@@ -86,17 +86,45 @@ http_handler (FILE *stream, u8 **patterns, u8 v2, u8 *stats_segment_name)
       fputs (NOT_FOUND_ERROR, stream);
       return;
     }
-  fputs ("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n", stream);
   stat_client_main_t shm;
   int rv = stat_segment_connect_r ((char *) stats_segment_name, &shm);
   if (rv)
     {
       fformat (stderr, "Couldn't connect to vpp, does %s exist?\n",
 	       stats_segment_name);
+      fputs ("HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", stream);
       return;
     }
-  dump_metrics (stream, patterns, v2, &shm);
+
+  /* Build the body before committing to a status line, so a failed scrape is
+   * reported to the client instead of looking like an empty successful one */
+  char *body = 0;
+  size_t body_size = 0;
+  FILE *body_stream = open_memstream (&body, &body_size);
+  if (body_stream == 0)
+    {
+      fformat (stderr, "Failed to create memory stream\n");
+      stat_segment_disconnect_r (&shm);
+      fputs ("HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", stream);
+      return;
+    }
+  rv = dump_metrics (body_stream, patterns, v2, &shm);
+  fclose (body_stream);
   stat_segment_disconnect_r (&shm);
+
+  if (rv)
+    {
+      free (body);
+      fputs ("HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", stream);
+      return;
+    }
+
+  fprintf (stream,
+	   "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n"
+	   "Content-Length: %lu\r\n\r\n",
+	   (unsigned long) body_size);
+  fwrite (body, 1, body_size, stream);
+  free (body);
 }
 
 static int

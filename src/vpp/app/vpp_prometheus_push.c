@@ -216,8 +216,14 @@ publish_metrics (struct Config *config, u8 **patterns, u8 v2,
       return -1;
     }
   // Write metrics to memory stream
-  dump_metrics (data_stream, patterns, v2, shm);
+  int rv = dump_metrics (data_stream, patterns, v2, shm);
   fclose (data_stream);
+  if (rv)
+    {
+      fprintf (stderr, "Failed to dump metrics, aborting push\n");
+      free (data);
+      return -1;
+    }
 
   char *header = NULL;
   size_t header_size = 0;

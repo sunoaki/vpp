@@ -126,7 +126,7 @@ startsWith (u8 *str, char *prefix)
   return false;
 }
 
-static void
+static int
 update_counters (sflow_main_t *smp, sflow_per_interface_data_t *sfif)
 {
   vnet_sw_interface_t *sw =
@@ -145,9 +145,8 @@ retry:
       /* Memory layout has changed or the segment access timed out */
       if (++attempts >= SFLOW_STAT_MAX_ATTEMPTS)
 	{
-	  SFLOW_WARN ("stat segment dump failed after %u attempts", attempts);
 	  vec_free (stats);
-	  return;
+	  return -1;
 	}
       vec_free (stats);
       stats = stat_segment_ls (NULL);
@@ -271,6 +270,7 @@ counter_polling_check (sflow_main_t *smp)
 {
   // see if we should poll one or more interfaces
   int polled = 0;
+  u8 segment_failed = 0;
   for (int ii = 0; ii < vec_len (smp->per_interface_data); ii++)
     {
       sflow_per_interface_data_t *sfif =
@@ -280,11 +280,18 @@ counter_polling_check (sflow_main_t *smp)
 	   || (smp->now_mono_S % smp->pollingS) ==
 		(sfif->hw_if_index % smp->pollingS)))
 	{
-	  update_counters (smp, sfif);
+	  if (update_counters (smp, sfif))
+	    {
+	      segment_failed = 1;
+	      break;
+	    }
 	  sfif->polled++;
 	  polled++;
 	}
     }
+  if (segment_failed)
+    SFLOW_WARN ("stat segment unreadable, skipping remaining interface "
+		"polls this tick");
   return polled;
 }
 
