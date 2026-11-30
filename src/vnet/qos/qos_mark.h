@@ -9,6 +9,12 @@
 #include <vnet/qos/qos_egress_map.h>
 
 /**
+ * per-interface vector of which map is used by which interface
+ * for each output source. The values are indices into qem_pool.
+ */
+extern index_t *qos_mark_configs[QOS_N_SOURCES];
+
+/**
  * enable QoS marking by associating a MAP with an interface.
  * The output_source specifies which protocol/header the QoS value
  * will be written into
@@ -17,6 +23,12 @@ extern int qos_mark_enable (u32 sw_if_index,
 			    qos_source_t output_source,
 			    qos_egress_map_id_t tid);
 extern int qos_mark_disable (u32 sw_if_index, qos_source_t output_source);
+
+/**
+ * Whether any interface still marks its packets with the map at this
+ * pool index.
+ */
+extern int qos_mark_egress_map_in_use (index_t qemi);
 
 typedef walk_rc_t (*qos_mark_walk_cb_t) (u32 sw_if_index,
 					 u32 map_id,
