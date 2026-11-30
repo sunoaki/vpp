@@ -980,6 +980,19 @@ quic_quicly_get_crypto_context (quic_ctx_t *ctx)
   return &crctx->ctx;
 }
 
+static quic_quicly_crypto_ctx_t *
+quic_quicly_crypto_context_get_if_valid (u32 cr_index)
+{
+  quic_quicly_crypto_main_t *qqcm = &quic_quicly_crypto_main;
+  quic_quicly_crypto_ctx_t **crctx;
+  u32 idx = QUIC_CRCTX_CTX_INDEX_DECODE_INDEX (cr_index);
+
+  if (pool_is_free_index (qqcm->crypto_ctx_pool, idx))
+    return 0;
+  crctx = pool_elt_at_index (qqcm->crypto_ctx_pool, idx);
+  return *crctx;
+}
+
 static_always_inline int
 quic_quicly_crypto_ctx_get_or_init (quic_ctx_t *ctx)
 {
@@ -1011,7 +1024,13 @@ quic_quicly_crypto_context_acquire_accept (quic_ctx_t *ctx)
   /* listener already created data */
   lctx = quic_quicly_get_quic_ctx (ctx->listener_ctx_id, 0);
   ctx->crypto_context_index = lctx->crypto_context_index;
-  crctx = quic_quicly_crypto_context_get (ctx->crypto_context_index);
+  crctx = quic_quicly_crypto_context_get_if_valid (ctx->crypto_context_index);
+  if (!crctx)
+    {
+      QUIC_ERR ("listener %u crypto context 0x%x is not allocated", ctx->listener_ctx_id,
+		ctx->crypto_context_index);
+      return -1;
+    }
   quic_quicly_crypto_context_reserve_data (crctx);
   return 0;
 }

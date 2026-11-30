@@ -573,7 +573,13 @@ quic_udp_session_accepted_callback (session_t * udp_session)
 
   ctx->crypto_engine = lctx->crypto_engine;
   ctx->ckpair_index = lctx->ckpair_index;
-  quic_eng_crypto_context_acquire_accept (ctx);
+  if (PREDICT_FALSE (quic_eng_crypto_context_acquire_accept (ctx)))
+    {
+      QUIC_DBG (2, "Rejecting UDP 0x%lx, listener %u has no crypto context",
+		ctx->udp_session_handle, ctx->listener_ctx_id);
+      quic_ctx_free (&quic_main, ctx);
+      return -1;
+    }
   udp_session->opaque = ctx_index;
   udp_session->session_state = SESSION_STATE_READY;
 
