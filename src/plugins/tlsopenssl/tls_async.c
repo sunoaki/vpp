@@ -384,9 +384,11 @@ tls_async_openssl_callback (SSL * s, void *cb_arg)
  * already been set in the initial call, and are meaningless here.
  * Therefore setting buf=null,num=0, to emphasize the point.
  * On successful write, TLS context total_async_write bytes are updated.
- * A resumed job can also return a negative value, e.g. when the write needs
- * transport progress (WANT_WRITE/WANT_READ). Nothing was written in that
- * case, so neither the tx fifo nor total_async_write is modified.
+ * A resumed job that did not write anything returns a non-positive value:
+ * a negative one when the write needs transport progress (WANT_WRITE,
+ * WANT_READ) or fails, zero when the peer sent close_notify or the job
+ * made no progress. Neither the tx fifo nor total_async_write is touched
+ * in that case, and the caller classifies the result with SSL_get_error().
  */
 static int
 openssl_async_write_from_fifo_into_ssl (svm_fifo_t *f, SSL *ssl,
@@ -397,7 +399,7 @@ openssl_async_write_from_fifo_into_ssl (svm_fifo_t *f, SSL *ssl,
   wrote = SSL_write (ssl, NULL, 0);
   ossl_check_err_is_fatal (ssl, wrote);
 
-  if (PREDICT_FALSE (wrote < 0))
+  if (PREDICT_FALSE (wrote <= 0))
     return wrote;
 
   oc->async_ctx.total_async_write -= wrote;
