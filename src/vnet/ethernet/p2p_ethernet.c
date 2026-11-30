@@ -176,10 +176,9 @@ p2p_ethernet_add_del (vlib_main_t * vm, u32 parent_if_index,
 	      p2pm->p2p_ethernet_by_sw_if_index[parent_if_index]--;
 
 	      /* Remove p2p_ethernet from hash map */
-	      p2p_key_t *p_p2pe_key;
-	      p_p2pe_key = clib_mem_alloc (sizeof (*p_p2pe_key));
-	      create_p2pe_key (p_p2pe_key, parent_if_index, client_mac);
-	      hash_unset_mem (p2pm->p2p_ethernet_by_key, p_p2pe_key);
+	      p2p_key_t p2pe_key;
+	      create_p2pe_key (&p2pe_key, parent_if_index, client_mac);
+	      hash_unset_mem_free (&p2pm->p2p_ethernet_by_key, &p2pe_key);
 	    }
 	  return rv;
 	}
