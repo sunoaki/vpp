@@ -173,6 +173,8 @@ int
 vnet_dns_resolve_name (vlib_main_t * vm, dns_main_t * dm, u8 * name,
 		       dns_pending_request_t * t, dns_cache_entry_t ** retp);
 
+int vnet_dns_response_to_reply (u8 *response, dns_resolve_name_t *rn, u32 *min_ttlp);
+
 void
 vnet_dns_send_dns6_request (vlib_main_t * vm, dns_main_t * dm,
 			    dns_cache_entry_t * ep, ip6_address_t * server);
