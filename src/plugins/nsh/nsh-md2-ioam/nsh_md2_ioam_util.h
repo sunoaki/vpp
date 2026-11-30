@@ -87,15 +87,25 @@ nsh_md2_ioam_encap_decap_ioam_v4_one_inline (vlib_main_t * vm,
   while (opt0 < limit0)
     {
       u8 type0;
+      uword remaining;
+
       type0 = opt0->type;
-      switch (type0)
+      if (type0 == 0) /* Pad1 */
 	{
-	case 0:		/* Pad1 */
 	  opt0 = (nsh_tlv_header_t *) ((u8 *) opt0) + 1;
 	  continue;
-	case 1:		/* PadN */
-	  break;
-	default:
+	}
+
+      remaining = (uword) ((u8 *) limit0 - (u8 *) opt0);
+      if (PREDICT_FALSE (remaining < sizeof (nsh_tlv_header_t) ||
+			 (uword) opt0->length + sizeof (nsh_tlv_header_t) > remaining))
+	{
+	  *next0 = drop_node_val;
+	  return;
+	}
+
+      if (type0 != 1) /* PadN carries no option body */
+	{
 	  nsh_option = nsh_md2_lookup_option (opt0->class, opt0->type);
 	  if ((nsh_option != NULL) && (hm->options[nsh_option->option_id]))
 	    {
@@ -105,7 +115,6 @@ nsh_md2_ioam_encap_decap_ioam_v4_one_inline (vlib_main_t * vm,
 		  return;
 		}
 	    }
-	  break;
 	}
       opt0 =
 	(nsh_tlv_header_t *) (((u8 *) opt0) + opt0->length +
