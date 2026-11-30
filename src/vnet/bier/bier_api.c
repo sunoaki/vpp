@@ -469,6 +469,16 @@ vl_api_bier_disp_entry_add_del_t_handler (vl_api_bier_disp_entry_add_del_t * mp)
         goto done;
     }
 
+    /*
+     * the payload protocol selects an entry in the per-proto arrays of
+     * the disposition entry, so it has to name one of them
+     */
+    if (mp->bde_payload_proto >= BIER_HDR_N_PROTO)
+    {
+        rv = VNET_API_ERROR_INVALID_VALUE;
+        goto done;
+    }
+
     vec_validate(brps, mp->bde_n_paths - 1);
     vec_foreach_index(ii, brps)
     {
