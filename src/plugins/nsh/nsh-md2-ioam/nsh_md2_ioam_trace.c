@@ -39,6 +39,18 @@ typedef CLIB_PACKED(struct {
   u32 elts[0]; /* Variable type. So keep it generic */
 }) nsh_md2_ioam_trace_option_t;
 
+/* Offset of elts[] measured from the option payload, which is what the TLV
+ * header length field counts.
+ */
+#define NSH_MD2_IOAM_TRACE_ELTS_OFFSET                                                             \
+  (offsetof (nsh_md2_ioam_trace_option_t, elts) - sizeof (nsh_tlv_header_t))
+
+/* The bound below compares a payload offset against trace->length, so the
+ * option's length field has to be the TLV header's length field.
+ */
+STATIC_ASSERT (offsetof (nsh_md2_ioam_trace_option_t, length) ==
+		 offsetof (nsh_tlv_header_t, length),
+	       "trace option must start with the NSH TLV header");
 
 #define foreach_nsh_md2_ioam_trace_stats				\
   _(SUCCESS, "Pkts updated with TRACE records")					\
@@ -181,7 +193,7 @@ int
 nsh_md2_ioam_trace_data_list_handler (vlib_buffer_t * b,
 				      nsh_tlv_header_t * opt)
 {
-  u8 elt_index = 0;
+  u32 elt_index = 0;
   nsh_md2_ioam_trace_option_t *trace =
     (nsh_md2_ioam_trace_option_t *) ((u8 *) opt);
   time_u64_t time_u64;
@@ -191,6 +203,7 @@ nsh_md2_ioam_trace_data_list_handler (vlib_buffer_t * b,
   nsh_md2_ioam_main_t *hm = &nsh_md2_ioam_main;
   nsh_main_t *gm = &nsh_main;
   u16 ioam_trace_type = 0;
+  u8 trace_data_size = 0;
 
   profile = nsh_trace_profile_find ();
 
@@ -201,17 +214,40 @@ nsh_md2_ioam_trace_data_list_handler (vlib_buffer_t * b,
 
 
   ioam_trace_type = profile->trace_type & TRACE_TYPE_MASK;
+  trace_data_size = fetch_trace_data_size (ioam_trace_type);
   time_u64.as_u64 = 0;
+
+  /* data_list_elts_left, ioam_trace_type and reserve all sit inside the option
+   * payload, so the payload has to cover the fixed part of the option before
+   * any of it is read.
+   */
+  if (PREDICT_FALSE (trace_data_size == 0 || trace->length < NSH_MD2_IOAM_TRACE_ELTS_OFFSET))
+    {
+      nsh_md2_ioam_trace_stats_increment_counter (NSH_MD2_IOAM_TRACE_FAILED, 1);
+      return (-1);
+    }
 
   if (PREDICT_TRUE (trace->data_list_elts_left))
     {
+      /* The element this node is about to fill starts at elts[] index
+       * data_list_elts_left - 1, so its last byte lies at this offset from
+       * the start of the option. Both data_list_elts_left and length come
+       * from the packet, so the option has to be proven long enough before
+       * anything is written.
+       */
+      if (PREDICT_FALSE (NSH_MD2_IOAM_TRACE_ELTS_OFFSET +
+			   (u32) trace->data_list_elts_left * trace_data_size >
+			 trace->length))
+	{
+	  nsh_md2_ioam_trace_stats_increment_counter (NSH_MD2_IOAM_TRACE_FAILED, 1);
+	  return (-1);
+	}
+
       trace->data_list_elts_left--;
       /* fetch_trace_data_size returns in bytes. Convert it to 4-bytes
        * to skip to this node's location.
        */
-      elt_index =
-	trace->data_list_elts_left *
-	fetch_trace_data_size (ioam_trace_type) / 4;
+      elt_index = trace->data_list_elts_left * trace_data_size / 4;
       elt = &trace->elts[elt_index];
       if (ioam_trace_type & BIT_TTL_NODEID)
 	{
