@@ -677,8 +677,8 @@ cnat_if_addr_add_del_translation_cb (addr_resolution_t * ar,
   if (is_del)
     {
       ct->ct_vip.ce_flags &= ~CNAT_EP_FLAG_RESOLVED;
-      ct->ct_cci = INDEX_INVALID;
       cnat_client_translation_deleted (ct->ct_cci, CNAT_FIB_TABLE);
+      ct->ct_cci = INDEX_INVALID;
       /* Are there remaining addresses ? */
       if (0 == cnat_resolve_addr (ar->sw_if_index, ar->af, address))
 	is_del = 0;
