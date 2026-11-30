@@ -615,6 +615,20 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
       log_err ("create_sw_interface: set flags failed\n  %U",
 	       format_clib_error, error);
       call_sw_interface_add_del_callbacks (vnm, *sw_if_index, 0);
+
+      /* undo the sub-interface programming done above */
+      if (template->type == VNET_SW_INTERFACE_TYPE_SUB && dev_class->subif_add_del_function)
+	{
+	  clib_error_t *del_error = dev_class->subif_add_del_function (
+	    vnm, hi->hw_if_index, (struct vnet_sw_interface_t *) template, 0);
+	  if (del_error)
+	    {
+	      log_err ("create_sw_interface: sub-interface rollback failed\n  %U",
+		       format_clib_error, del_error);
+	      clib_error_free (del_error);
+	    }
+	}
+
       vnet_sw_interface_t *sw =
 	pool_elt_at_index (im->sw_interfaces, *sw_if_index);
       pool_put (im->sw_interfaces, sw);
