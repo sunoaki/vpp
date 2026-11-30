@@ -201,8 +201,16 @@ vlib_node_unserialize (u8 * vector)
     {
       nnodes = unserialize_likely_small_unsigned_integer (sm);
 
+      /*
+       * A thread can serialize with no nodes. The count is read into a
+       * u32, so subtracting one from a zero count would wrap to ~0 and
+       * size the vector for 2^32 pointers, which is the wrap the thread
+       * count above is guarded against. Leave this thread's vector null
+       * and let the node loop below skip it, as the next count does.
+       */
       nodes = 0;
-      vec_validate (nodes, nnodes - 1);
+      if (nnodes > 0)
+	vec_validate (nodes, nnodes - 1);
       vec_add1 (nodes_by_thread, nodes);
 
       for (j = 0; j < nnodes; j++)
