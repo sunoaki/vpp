@@ -377,6 +377,7 @@ void lb_garbage_collection()
   vec_foreach(i, to_be_removed_vips) {
       vip = &lbm->vips[*i];
       pool_free (vip->as_indexes);
+      vec_free (vip->new_flow_table);
       pool_put (lbm->vips, vip);
   }
 
@@ -840,9 +841,6 @@ next:
   continue;
   }
 
-  //Garbage collection maybe
-  lb_vip_garbage_collection(vip);
-
   if (indexes != NULL) {
     vec_foreach(ip, indexes) {
       lbm->ass[*ip].flags &= ~LB_AS_FLAGS_USED;
@@ -858,6 +856,10 @@ next:
     //Recompute flows
     lb_vip_update_new_flow_table(vip);
   }
+
+  /* Garbage collection maybe. Runs after the removals above so that the
+   * concurrency guard sees the last_used stamped on this call's ASs. */
+  lb_vip_garbage_collection (vip);
 
   vec_free(indexes);
   return 0;
@@ -1093,6 +1095,13 @@ lb_vip_del_adjacency (lb_main_t *lbm, lb_vip_t *vip)
   fib_table_entry_special_remove(0, &pfx, lb_fib_src);
 }
 
+static bool
+lb_vip_add_is_nodeport (const lb_vip_add_args_t *args)
+{
+  return ((args->type == LB_VIP_TYPE_IP4_NAT4 || args->type == LB_VIP_TYPE_IP6_NAT6) &&
+	  args->port != 0 && args->encap_args.srv_type == LB_SRV_TYPE_NODEPORT);
+}
+
 int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
 {
   lb_main_t *lbm = &lb_main;
@@ -1165,6 +1174,22 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
       return VNET_API_ERROR_VALUE_EXIST;
     }
 
+  /* NodePort VIPs are keyed by node port across the whole node, so the
+   * uniqueness check has to happen before anything is allocated: undoing a
+   * partial VIP is not sound for per-port VIPs, where lb_vip_add_adjacency
+   * shares the vip_prefix_index of a sibling port VIP instead of installing
+   * its own FIB entry. */
+  u32 nodeport_key = 0;
+  if (lb_vip_add_is_nodeport (&args))
+    {
+      nodeport_key = clib_host_to_net_u16 (args.port);
+      if (hash_get_mem (lbm->vip_index_by_nodeport, &nodeport_key))
+	{
+	  lb_put_writer_lock ();
+	  return VNET_API_ERROR_VALUE_EXIST;
+	}
+    }
+
   //Allocate
   pool_get(lbm->vips, vip);
 
@@ -1218,21 +1243,10 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
   //Create adjacency to direct traffic
   lb_vip_add_adjacency(lbm, vip, &vip_prefix_index);
 
-  if ( (lb_vip_is_nat4_port(vip) || lb_vip_is_nat6_port(vip))
-      && (args.encap_args.srv_type == LB_SRV_TYPE_NODEPORT) )
+  if (lb_vip_add_is_nodeport (&args))
     {
-      u32 key;
-      uword * entry;
-
       //Create maping from nodeport to vip_index
-      key = clib_host_to_net_u16(args.port);
-      entry = hash_get_mem (lbm->vip_index_by_nodeport, &key);
-      if (entry) {
-        lb_put_writer_lock();
-        return VNET_API_ERROR_VALUE_EXIST;
-      }
-
-      hash_set_mem (lbm->vip_index_by_nodeport, &key, vip - lbm->vips);
+      hash_set_mem (lbm->vip_index_by_nodeport, &nodeport_key, vip - lbm->vips);
 
       /* receive packets destined to NodeIP:NodePort */
       udp_register_dst_port (vm, args.port, lb4_nodeport_node.index, 1);
