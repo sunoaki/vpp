@@ -236,9 +236,10 @@ def check_patchset():
         # A set means the file no longer exists on disk, so only its CRCs at
         # the revision are collected, below, and the removal is reported
         if not isinstance(new_file_crcs, set):
-            # Ignore files that have version < 1.0.0
+            # Ignore files that have version < 1.0.0. A file without a version
+            # directive reports the int 0 rather than "0", and is still checked
             version = new_file_crcs.get("_version", {}).get("major")
-            if not version or version == "0":
+            if version == "0":
                 continue
             newcrcs.update(new_file_crcs)
 
