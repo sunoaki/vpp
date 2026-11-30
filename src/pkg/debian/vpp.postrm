@@ -1,21 +1,31 @@
 #!/bin/sh -e
 
-removed=
+# dpkg runs postrm on every upgrade as well as on removal, so unbinding
+# unconditionally would detach devices that are in use, including a management
+# NIC. Only the final removal unbinds, which matches the "$1 -eq 0" guard on
+# %postun in extras/rpm/vpp.spec.
+case "${1}" in
+remove|purge)
+    removed=
 
-# Unbind user-mode PCI drivers
-pci_dirs=`find /sys/bus/pci/drivers -type d -name igb_uio -o -name uio_pci_generic -o -name vfio-pci`
-for d in $pci_dirs; do
-    for f in ${d}/*; do
-        [ -e "${f}/config" ] || continue
-        echo ${f##*/} > ${d}/unbind
-        basename `dirname ${f}` | xargs echo -n "Removing driver"; echo " for PCI ID" `basename ${f}`
-        removed=y
+    # Unbind user-mode PCI drivers
+    pci_dirs=`find /sys/bus/pci/drivers -type d \( -name igb_uio -o -name uio_pci_generic -o -name vfio-pci \)`
+    for d in $pci_dirs; do
+        for f in ${d}/*; do
+            [ -e "${f}/config" ] || continue
+            echo ${f##*/} > ${d}/unbind
+            basename `dirname ${f}` | xargs echo -n "Removing driver"; echo " for PCI ID" `basename ${f}`
+            removed=y
+        done
     done
-done
-if [ -n "${removed}" ]; then
-    echo "There are changes in PCI drivers, rescanning"
-    echo 1 > /sys/bus/pci/rescan
-else
-    echo "There weren't PCI devices bound"
-fi
-
+    if [ -n "${removed}" ]; then
+        echo "There are changes in PCI drivers, rescanning"
+        echo 1 > /sys/bus/pci/rescan
+    else
+        echo "There weren't PCI devices bound"
+    fi
+    ;;
+*)
+    echo "Package is not being removed, user-mode PCI drivers left bound"
+    ;;
+esac
