@@ -2015,7 +2015,14 @@ ethernet_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_create)
     {
       subint = ethernet_sw_interface_get_owned_config (vnm, sw_if_index);
       if (subint)
-	*subint = (subint_config_t) {};
+	{
+	  vnet_sw_interface_t *si = vnet_get_sw_interface (vnm, sw_if_index);
+
+	  *subint = (subint_config_t) {};
+
+	  if (si->type == VNET_SW_INTERFACE_TYPE_P2P)
+	    pool_put_index (p2p_main.p2p_subif_pool, si->p2p.pool_index);
+	}
       return 0;
     }
 
