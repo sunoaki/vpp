@@ -95,6 +95,14 @@ format_bier_hdr_proto (u8 *s, va_list *ap)
 {
     bier_hdr_proto_id_t pi = va_arg(*ap, int);
 
+    /*
+     * the proto is a 6 bit field of the header, so a value taken from
+     * a received packet can be past the end of the names array
+     */
+    if (pi >= BIER_HDR_N_PROTO)
+    {
+        return (format(s, "unknown:%d", pi));
+    }
     return (format(s, "%s", bier_hdr_proto_names[pi]));
 }
 
