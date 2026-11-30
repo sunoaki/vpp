@@ -1411,6 +1411,7 @@ vlib_worker_thread_barrier_sync_int (vlib_main_t * vm, const char *func_name)
 	  fformat (stderr, "%s: worker thread deadlock\n", __func__);
 	  os_panic ();
 	}
+      CLIB_PAUSE ();
     }
 
   t_closed = now - vm->barrier_epoch;
@@ -1491,6 +1492,7 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
 	  fformat (stderr, "%s: worker thread deadlock\n", __func__);
 	  os_panic ();
 	}
+      CLIB_PAUSE ();
     }
 
   /* Wait for reforks before continuing */
@@ -1508,6 +1510,7 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
 		       __func__);
 	      os_panic ();
 	    }
+	  CLIB_PAUSE ();
 	}
       vlib_stats_segment_unlock ();
     }
