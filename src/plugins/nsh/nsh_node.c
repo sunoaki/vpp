@@ -27,6 +27,28 @@ nsh_header_len_ok (vlib_main_t *vm, vlib_buffer_t *b, u32 header_len)
 	 header_len <= vlib_buffer_length_in_chain (vm, b) && header_len <= b->current_length;
 }
 
+/* The trace record is filled from packet data, so the copy is bounded by the
+ * length the caller has already established is present at hdr: the header it
+ * validated, the rewrite it just pushed, or zero for the node types that hold
+ * no NSH header at all. The destination is zeroed first so the formatter never
+ * decodes bytes the node did not copy. One definition serves every march
+ * variant and nsh_pop.c. */
+void nsh_trace_header (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
+		       nsh_base_header_t *hdr, u32 header_len);
+
+#ifndef CLIB_MARCH_VARIANT
+void
+nsh_trace_header (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
+		  nsh_base_header_t *hdr, u32 header_len)
+{
+  nsh_input_trace_t *tr = vlib_add_trace (vm, node, b, sizeof (*tr));
+  u32 copy_len = clib_min (header_len, (u32) sizeof (tr->trace_data));
+
+  clib_memset (tr->trace_data, 0, sizeof (tr->trace_data));
+  clib_memcpy_fast (tr->trace_data, hdr, copy_len);
+}
+#endif
+
 /* Moving current_data backwards is bounded by the buffer pre-data alone, so a
  * rewrite header longer than that space would put current_data in front of the
  * data area and the copy would write outside the packet. */
@@ -305,6 +327,7 @@ nsh_input_map (vlib_main_t * vm,
 	  uword *entry0, *entry1;
 	  nsh_base_header_t *hdr0 = 0, *hdr1 = 0;
 	  u32 header_len0 = 0, header_len1 = 0;
+	  u32 trace_len0 = 0, trace_len1 = 0;
 	  u32 nsp_nsi0, nsp_nsi1;
 	  u32 ttl0, ttl1;
 	  u32 error0, error1;
@@ -354,6 +377,9 @@ nsh_input_map (vlib_main_t * vm,
 	    {
 	      nsp_nsi0 = hdr0->nsp_nsi;
 	      header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
+	      /* The copy is one memcpy from hdr0, so only the bytes of this
+	       * buffer are safe even though the header may span the chain. */
+	      trace_len0 = clib_min (header_len0, (u32) b0->current_length);
 	      if (PREDICT_FALSE (!nsh_header_len_ok (vm, b0, header_len0)))
 		{
 		  error0 = NSH_NODE_ERROR_BAD_LEN;
@@ -414,6 +440,10 @@ nsh_input_map (vlib_main_t * vm,
 		  goto trace0;
 		}
 	      nsp_nsi0 = proxy0->nsp_nsi;
+
+	      /* The payload is an NSH packet whose length was never validated,
+	       * so bound the trace copy by the bytes this buffer holds. */
+	      trace_len0 = clib_min ((hdr0->length & NSH_LEN_MASK) * 4, (u32) b0->current_length);
 	    }
 
 	  entry0 = hash_get_mem (nm->nsh_mapping_by_key, &nsp_nsi0);
@@ -497,6 +527,7 @@ nsh_input_map (vlib_main_t * vm,
 		  goto trace0;
 		}
 	      hdr0 = vlib_buffer_get_current (b0);
+	      trace_len0 = encap_hdr_len0;
 
 	      goto trace0;
 	    }
@@ -519,25 +550,23 @@ nsh_input_map (vlib_main_t * vm,
 		{
 		  nsh_md2_encap (b0, hdr0, nsh_entry0);
 		}
-
+	      trace_len0 = encap_hdr_len0;
 	    }
 
 	trace0:
 	  b0->error = error0 ? node->errors[error0] : 0;
 
 	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
-	    {
-	      nsh_input_trace_t *tr =
-		vlib_add_trace (vm, node, b0, sizeof (*tr));
-	      clib_memcpy_fast (&(tr->trace_data), hdr0,
-				((hdr0->length & NSH_LEN_MASK) * 4));
-	    }
+	    nsh_trace_header (vm, node, b0, hdr0, trace_len0);
 
 	  /* Process packet 1 */
 	  if (node_type == NSH_INPUT_TYPE)
 	    {
 	      nsp_nsi1 = hdr1->nsp_nsi;
 	      header_len1 = (hdr1->length & NSH_LEN_MASK) * 4;
+	      /* The copy is one memcpy from hdr1, so only the bytes of this
+	       * buffer are safe even though the header may span the chain. */
+	      trace_len1 = clib_min (header_len1, (u32) b1->current_length);
 	      if (PREDICT_FALSE (!nsh_header_len_ok (vm, b1, header_len1)))
 		{
 		  error1 = NSH_NODE_ERROR_BAD_LEN;
@@ -598,6 +627,10 @@ nsh_input_map (vlib_main_t * vm,
 		  goto trace1;
 		}
 	      nsp_nsi1 = proxy1->nsp_nsi;
+
+	      /* The payload is an NSH packet whose length was never validated,
+	       * so bound the trace copy by the bytes this buffer holds. */
+	      trace_len1 = clib_min ((hdr1->length & NSH_LEN_MASK) * 4, (u32) b1->current_length);
 	    }
 
 	  entry1 = hash_get_mem (nm->nsh_mapping_by_key, &nsp_nsi1);
@@ -681,6 +714,7 @@ nsh_input_map (vlib_main_t * vm,
 		  goto trace1;
 		}
 	      hdr1 = vlib_buffer_get_current (b1);
+	      trace_len1 = encap_hdr_len1;
 
 	      goto trace1;
 	    }
@@ -703,19 +737,14 @@ nsh_input_map (vlib_main_t * vm,
 		{
 		  nsh_md2_encap (b1, hdr1, nsh_entry1);
 		}
-
+	      trace_len1 = encap_hdr_len1;
 	    }
 
 	trace1:
 	  b1->error = error1 ? node->errors[error1] : 0;
 
 	  if (PREDICT_FALSE (b1->flags & VLIB_BUFFER_IS_TRACED))
-	    {
-	      nsh_input_trace_t *tr =
-		vlib_add_trace (vm, node, b1, sizeof (*tr));
-	      clib_memcpy_fast (&(tr->trace_data), hdr1,
-				((hdr1->length & NSH_LEN_MASK) * 4));
-	    }
+	    nsh_trace_header (vm, node, b1, hdr1, trace_len1);
 
 	  vlib_validate_buffer_enqueue_x2 (vm, node, next_index, to_next,
 					   n_left_to_next, bi0, bi1, next0,
@@ -731,6 +760,7 @@ nsh_input_map (vlib_main_t * vm,
 	  uword *entry0;
 	  nsh_base_header_t *hdr0 = 0;
 	  u32 header_len0 = 0;
+	  u32 trace_len0 = 0;
 	  u32 nsp_nsi0;
 	  u32 ttl0;
 	  u32 error0;
@@ -759,6 +789,9 @@ nsh_input_map (vlib_main_t * vm,
 	    {
 	      nsp_nsi0 = hdr0->nsp_nsi;
 	      header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
+	      /* The copy is one memcpy from hdr0, so only the bytes of this
+	       * buffer are safe even though the header may span the chain. */
+	      trace_len0 = clib_min (header_len0, (u32) b0->current_length);
 	      if (PREDICT_FALSE (!nsh_header_len_ok (vm, b0, header_len0)))
 		{
 		  error0 = NSH_NODE_ERROR_BAD_LEN;
@@ -819,6 +852,10 @@ nsh_input_map (vlib_main_t * vm,
 		  goto trace00;
 		}
 	      nsp_nsi0 = proxy0->nsp_nsi;
+
+	      /* The payload is an NSH packet whose length was never validated,
+	       * so bound the trace copy by the bytes this buffer holds. */
+	      trace_len0 = clib_min ((hdr0->length & NSH_LEN_MASK) * 4, (u32) b0->current_length);
 	    }
 
 	  entry0 = hash_get_mem (nm->nsh_mapping_by_key, &nsp_nsi0);
@@ -905,6 +942,7 @@ nsh_input_map (vlib_main_t * vm,
 		  goto trace00;
 		}
 	      hdr0 = vlib_buffer_get_current (b0);
+	      trace_len0 = encap_hdr_len0;
 
 	      goto trace00;
 	    }
@@ -926,18 +964,13 @@ nsh_input_map (vlib_main_t * vm,
 		{
 		  nsh_md2_encap (b0, hdr0, nsh_entry0);
 		}
-
+	      trace_len0 = encap_hdr_len0;
 	    }
 
 	trace00:b0->error = error0 ? node->errors[error0] : 0;
 
 	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
-	    {
-	      nsh_input_trace_t *tr =
-		vlib_add_trace (vm, node, b0, sizeof (*tr));
-	      clib_memcpy_fast (&(tr->trace_data[0]), hdr0,
-				((hdr0->length & NSH_LEN_MASK) * 4));
-	    }
+	    nsh_trace_header (vm, node, b0, hdr0, trace_len0);
 
 	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
 					   n_left_to_next, bi0, next0);
