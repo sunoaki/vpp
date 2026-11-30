@@ -537,9 +537,7 @@ _hash_create (uword elts, hash_t * h_user)
       h->is_user = 0;
     }
 
-  vec_validate_aligned (
-    h->is_user, ((elts / BITS (h->is_user[0])) * sizeof (h->is_user[0])) - 1,
-    CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (h->is_user, elts / BITS (h->is_user[0]) - 1, CLIB_CACHE_LINE_BYTES);
   h->log2_pair_size = log2_pair_size;
   h->elts = 0;
 
