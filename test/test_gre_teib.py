@@ -174,6 +174,14 @@ class TestGreTeib(VppTestCase):
             sw_if_index=tunnel.sw_if_index,
         )
 
+    def teib_peers_on(self, sw_if_index):
+        """the peers the TEIB dump lists against an sw_if_index"""
+        return [
+            str(entry.entry.peer)
+            for entry in self.vapi.teib_dump()
+            if entry.entry.sw_if_index == sw_if_index
+        ]
+
     def test_gre_teib_unbound_peer(self):
         """a peer's adj fib is removed from the table the entry put it in
 
@@ -208,14 +216,12 @@ class TestGreTeib(VppTestCase):
         table 0.
 
         Each peer this case adds is removed by handle, and the second one is
-        removed before the tunnel goes: a TEIB entry outlives the interface it
-        names. vnet_gre_tunnel_delete does walk the interface's entries through
-        teib_walk_itf, but gre_tunnel_delete_teib_walk only drops the
-        multipoint hash alias: it never calls teib_entry_del and never frees
-        the teib_pool element, so the entry survives its tunnel. Left
-        registered, the re-added peer would be deleted at teardown against a
-        sw_if_index that the tunnel delete freed, and teib_api.c rejects such
-        an index before the delete runs.
+        removed before the tunnel goes. Since teib.c's interface add/del
+        callback now deletes an entry with its interface, the tunnel delete
+        would also take the entry, and teardown would then query a peer that
+        names a sw_if_index the API no longer accepts; teib_api.c validates
+        that index before the delete. Removing the peer first keeps the
+        assertions on teib_entry_del's own path, which is what this case pins.
         """
         for is_ip6 in (False, True):
             with self.subTest(is_ip6=is_ip6):
@@ -311,6 +317,69 @@ class TestGreTeib(VppTestCase):
                     self.registry.unregister(table.object_id(), self.logger)
                     table.remove_vpp_config()
 
+    def test_gre_teib_tunnel_delete(self):
+        """a tunnel takes its TEIB entries with it, index reuse included
+
+        teib_entry_del is reachable only from teib_api.c and teib_cli.c, so a
+        tunnel an operator deletes is not a path that ever ran it on a peer.
+        Without teib.c's interface add/del callback the entry stays in the
+        pool and in the hash keyed by a sw_if_index the pool then hands to the
+        next interface created. The entry's te_peer_fib_index, its
+        FIB_SOURCE_ADJ adj fib and the lock that count holds on that table
+        stay behind with it, and a lookup for a peer on the index now names an
+        interface that never had the entry.
+
+        The tunnel is multipoint so the GRE delete path has entries to walk at
+        all: vnet_gre_tunnel_delete runs gre_tunnel_delete_teib_walk only for
+        TUNNEL_MODE_MP, and that walk drops the multipoint hash alias without
+        deleting the entry. The peer is created while the tunnel is bound to
+        table 1, so the adj fib and the FIB_SOURCE_ADJ lock are in table 1,
+        and table 0 stays free of them for the assertions that follow.
+
+        Deleting the interface runs the add/del callbacks at the low priority
+        first, and ip4_sw_interface_add_del/ip6_sw_interface_add_del move the
+        dying interface to table 0 there, which runs teib_walk_table_bind and
+        re-homes the entry's adj fib and its count into table 0 before the
+        teib callback at the high priority deletes the entry. So the adj fib is
+        gone from both tables after the delete, and what the reused index is
+        checked against is that the dump no longer lists the peer.
+
+        The interface that takes the index over is created next, and only
+        then is the dump read again: an entry left behind is keyed by the index
+        alone, so it is listed against the new interface. A peer added on the
+        new interface for the same address reachable from the same underlay is
+        accepted and listed once, which pins that the hash slot went with the
+        entry: a stale key would answer the add with ENTRY_ALREADY_EXISTS and
+        leave the dump listing the old peer beside the new one.
+        """
+        for is_ip6 in (False, True):
+            with self.subTest(is_ip6=is_ip6):
+                table = VppIpTable(self, 1, is_ip6=is_ip6).add_vpp_config()
+                try:
+                    peer = "198.19.0.6" if not is_ip6 else "2001:db8::6"
+                    tunnel = self.make_tunnel(is_ip6, 0x12345678, multipoint=True)
+                    self.bind_to_table(tunnel, is_ip6, 1)
+                    self.make_peer(tunnel, is_ip6, peer)
+                    self.assertEqual(self.teib_peers_on(tunnel.sw_if_index), [peer])
+                    self.assertTrue(self.peer_has_adj_fib(is_ip6, 1, peer, tunnel))
+                    self.assertFalse(self.peer_has_adj_fib(is_ip6, 0, peer, tunnel))
+
+                    self.delete_tunnel(tunnel)
+                    self.assertEqual(self.teib_peers_on(tunnel.sw_if_index), [])
+                    self.assertFalse(self.peer_has_adj_fib(is_ip6, 0, peer, tunnel))
+                    self.assertFalse(self.peer_has_adj_fib(is_ip6, 1, peer, tunnel))
+
+                    reused = self.make_tunnel(is_ip6, 0x12345678, multipoint=True)
+                    self.assertEqual(reused.sw_if_index, tunnel.sw_if_index)
+                    self.assertEqual(self.teib_peers_on(reused.sw_if_index), [])
+                    self.make_peer(reused, is_ip6, peer)
+                    self.assertEqual(self.teib_peers_on(reused.sw_if_index), [peer])
+                    self.assertTrue(self.peer_has_adj_fib(is_ip6, 0, peer, reused))
+                    self.delete_tunnel(reused)
+                finally:
+                    self.registry.unregister(table.object_id(), self.logger)
+                    table.remove_vpp_config()
+
     def packet(self, is_ip6, key):
         outer = (
             IPv6(src=self.pg0.remote_ip6, dst=self.pg0.local_ip6)
@@ -400,7 +469,15 @@ class TestGreTeib(VppTestCase):
                     self.check_p2p_precedence(True, key, p2p_first)
 
     def test_gre_teib_cross_mp(self):
-        """Conflicting MP aliases preserve their owner and restore a survivor"""
+        """Conflicting MP aliases preserve their owner and restore a survivor
+
+        The first tunnel is deleted while its peer is configured, and the
+        teib.c interface add/del callback deletes that peer with it: the entry
+        is keyed by the index the delete frees, and the dump must not list it
+        against whichever interface takes the index next. The re-created
+        tunnel gets that index back, is listed with no peer, and takes the
+        same peer again.
+        """
         for is_ip6 in (False, True):
             table = VppIpTable(self, 1, is_ip6=is_ip6).add_vpp_config()
             for key in (0, 0x12345678):
@@ -417,17 +494,18 @@ class TestGreTeib(VppTestCase):
                     self.assert_ingress(is_ip6, first, second)
                     previous_index = first.sw_if_index
                     self.delete_tunnel(first)
-                    self.assertTrue(first_peer.query_vpp_config())
+                    self.assertFalse(first_peer.query_vpp_config())
+                    self.registry.unregister(first_peer.object_id(), self.logger)
                     self.assert_tunnels(second)
                     self.assert_ingress(is_ip6, second)
                     first = self.make_tunnel(is_ip6, key, multipoint=True)
                     self.assertEqual(first.sw_if_index, previous_index)
-                    self.assertTrue(first_peer.query_vpp_config())
+                    self.assertEqual(self.teib_peers_on(first.sw_if_index), [])
+                    first_peer = self.make_peer(first, is_ip6, "198.19.0.2")
                     self.assert_tunnels(first, second)
                     self.assert_ingress(is_ip6, second, first)
                     second_peer.remove_vpp_config()
                     self.assert_ingress(is_ip6, first, second)
-                    first_peer.remove_vpp_config()
                     self.delete_tunnel(first)
                     self.delete_tunnel(second)
             table.remove_vpp_config()
