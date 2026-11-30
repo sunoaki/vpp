@@ -485,7 +485,7 @@ int lb_conf(ip4_address_t *ip4_address, ip6_address_t *ip6_address,
 {
   lb_main_t *lbm = &lb_main;
 
-  if (!is_pow2(per_cpu_sticky_buckets))
+  if (0 == per_cpu_sticky_buckets || !is_pow2 (per_cpu_sticky_buckets))
     return VNET_API_ERROR_INVALID_MEMORY_SIZE;
 
   lb_get_writer_lock(); //Not exactly necessary but just a reminder that it exists for my future self
@@ -1150,10 +1150,11 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
       return VNET_API_ERROR_INVALID_ARGUMENT;
     }
 
-  if (!is_pow2(args.new_length)) {
-    lb_put_writer_lock();
-    return VNET_API_ERROR_INVALID_MEMORY_SIZE;
-  }
+  if (args.new_length == 0 || !is_pow2 (args.new_length))
+    {
+      lb_put_writer_lock ();
+      return VNET_API_ERROR_INVALID_MEMORY_SIZE;
+    }
 
   if (ip46_prefix_is_ip4(&(args.prefix), args.plen) &&
       !lb_vip_is_ip4(type)) {
