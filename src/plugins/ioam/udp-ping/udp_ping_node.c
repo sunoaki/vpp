@@ -11,6 +11,7 @@
 #include <vnet/ip/ip.h>
 #include <vnet/ip/ip6_hop_by_hop.h>
 #include <ioam/encap/ip6_ioam_trace.h>
+#include <ioam/ioam_option.h>
 #include <ioam/encap/ip6_ioam_e2e.h>
 #include <ioam/udp-ping/udp_ping_packet.h>
 #include <ioam/udp-ping/udp_ping.h>
@@ -425,6 +426,7 @@ udp_ping_analyse_hbh (vlib_buffer_t * b0,
 		      ip6_hop_by_hop_option_t * limit0, u16 len)
 {
   u8 type0;
+  u32 trace_data_len;
   ip46_udp_ping_flow *ip46_flow;
   u16 flow_index;
   ioam_analyser_data_t *data;
@@ -464,18 +466,18 @@ udp_ping_analyse_hbh (vlib_buffer_t * b0,
 	  /* Add trace for here as it hasnt been done yet */
 	  vnet_buffer (b0)->sw_if_index[VLIB_TX] = ~0;
 	  trace = (ioam_trace_option_t *) opt0;
+	  trace_data_len = ioam_trace_data_len (opt0, trace->hdr.length,
+						vlib_buffer_get_current (b0) + b0->current_length);
 	  if (PREDICT_FALSE
 	      (trace->trace_hdr.ioam_trace_type & BIT_LOOPBACK_REPLY))
 	    {
-	      ip6_ioam_analyse_hbh_trace_loopback (data, &trace->trace_hdr,
-						   (trace->hdr.length - 2));
+	      ip6_ioam_analyse_hbh_trace_loopback (data, &trace->trace_hdr, trace_data_len);
 	      return;
 	    }
 	  ip6_hbh_ioam_trace_data_list_handler (b0,
 						vlib_buffer_get_current (b0),
 						opt0);
-	  (void) ip6_ioam_analyse_hbh_trace (data, &trace->trace_hdr, len,
-					     (trace->hdr.length - 2));
+	  (void) ip6_ioam_analyse_hbh_trace (data, &trace->trace_hdr, len, trace_data_len);
 	  break;
 	case HBH_OPTION_TYPE_IOAM_EDGE_TO_EDGE:
 	  e2e = (ioam_e2e_option_t *) opt0;
