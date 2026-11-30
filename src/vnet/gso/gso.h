@@ -184,6 +184,101 @@ gso_fixup_segmented_buf (vlib_main_t *vm, vlib_buffer_t *b0, u32 next_tcp_seq,
     }
 }
 
+/**
+ * Number of bytes preceding the TCP payload in the first buffer, i.e. the
+ * L2/L3/L4 headers copied verbatim to every segmented buffer.
+ */
+static_always_inline i32
+gso_segment_hdr_sz (vlib_buffer_t *b)
+{
+  return ((i32) vnet_buffer (b)->l4_hdr_offset - (i32) b->current_data) +
+	 (i32) vnet_buffer2 (b)->gso_l4_hdr_sz;
+}
+
+typedef enum
+{
+  GSO_SEGMENT_VALID = 0,
+  GSO_SEGMENT_INVALID_GSO_SIZE,
+  GSO_SEGMENT_INVALID_HDR_OFFSET,
+  GSO_SEGMENT_TOO_MANY_SEGMENTS,
+} gso_segment_validation_t;
+
+/**
+ * How a GSO packet splits: the headers copied to every segment, the payload
+ * after them, the payload carried by a segment, and the number of segments
+ * needed for that payload.
+ */
+typedef struct
+{
+  u32 hdr_sz;
+  u32 data_size;
+  u32 size;
+  u32 n_bufs;
+} gso_segment_geometry_t;
+
+/**
+ * gso_size and the header offsets reach the segmenting node from the guest
+ * (virtio, vhost, tap) and from parsed packet headers, so they must not be
+ * trusted. A zero gso_size leaves the segment payload size at zero and the
+ * segment count divides by it, and header offsets or sizes beyond the first
+ * buffer make the header copy length underflow or overrun. On a valid packet
+ * the segment geometry is stored in g.
+ */
+static_always_inline gso_segment_validation_t
+gso_segment_validate (vlib_main_t *vm, vlib_buffer_t *b, gso_segment_geometry_t *g)
+{
+  i32 l4_hdr_offset = (i32) vnet_buffer (b)->l4_hdr_offset - (i32) b->current_data;
+  i32 hdr_sz = gso_segment_hdr_sz (b);
+  i32 default_data_sz = vlib_buffer_get_default_data_size (vm);
+  u32 chain_sz;
+
+  if (vnet_buffer2 (b)->gso_size == 0)
+    return GSO_SEGMENT_INVALID_GSO_SIZE;
+
+  /*
+   * The TCP sequence number and flags are read and rewritten at the L4
+   * offset, so at least a fixed TCP header must fit in the first buffer.
+   */
+  if (l4_hdr_offset < 0 || l4_hdr_offset + (i32) sizeof (tcp_header_t) > (i32) b->current_length)
+    return GSO_SEGMENT_INVALID_HDR_OFFSET;
+
+  /*
+   * The headers are copied verbatim out of the first buffer, so the copy
+   * length must not run past it. It may end exactly at its end, with the
+   * payload continuing in the chained buffers.
+   */
+  if (hdr_sz < 0 || hdr_sz > (i32) b->current_length)
+    return GSO_SEGMENT_INVALID_HDR_OFFSET;
+
+  /*
+   * The headers must leave room in a buffer for the segment payload, or the
+   * payload size computed from that room is zero and the segment count
+   * divides by zero.
+   */
+  if (hdr_sz >= default_data_sz)
+    return GSO_SEGMENT_INVALID_HDR_OFFSET;
+
+  /* and the chain must carry payload beyond the headers to segment */
+  chain_sz = vlib_buffer_length_in_chain (vm, b);
+  if (hdr_sz >= (i32) chain_sz)
+    return GSO_SEGMENT_INVALID_HDR_OFFSET;
+
+  g->hdr_sz = hdr_sz;
+  g->data_size = chain_sz - g->hdr_sz;
+  g->size = clib_min ((u32) vnet_buffer2 (b)->gso_size, (u32) default_data_sz - g->hdr_sz);
+  g->n_bufs = (g->data_size + g->size - 1) / g->size;
+
+  /*
+   * A small gso_size makes the segment count far exceed what a u16 can hold.
+   * Truncating it would size the vectors to the truncated count while the
+   * copy loop runs to the full payload, indexing past their end.
+   */
+  if (g->n_bufs > 0xffff)
+    return GSO_SEGMENT_TOO_MANY_SEGMENTS;
+
+  return GSO_SEGMENT_VALID;
+}
+
 static_always_inline u32
 gso_segment_buffer_inline (vlib_main_t *vm,
 			   vnet_interface_per_thread_data_t *ptd,
@@ -194,18 +289,20 @@ gso_segment_buffer_inline (vlib_main_t *vm,
 
   u8 oflags = vnet_buffer (b)->oflags;
   i16 l4_hdr_offset = vnet_buffer (b)->l4_hdr_offset;
-  u16 gso_size = vnet_buffer2 (b)->gso_size;
   u16 l4_hdr_sz = vnet_buffer2 (b)->gso_l4_hdr_sz;
+  gso_segment_geometry_t g = { 0 };
+
+  if (PREDICT_FALSE (gso_segment_validate (vm, b, &g) != GSO_SEGMENT_VALID))
+    return 0;
 
   u8 tcp_flags = 0, tcp_flags_no_fin_psh = 0;
   u32 default_bflags =
     b->flags & ~(VNET_BUFFER_F_GSO | VLIB_BUFFER_NEXT_PRESENT);
-  u16 hdr_sz = (l4_hdr_offset - b->current_data) + l4_hdr_sz;
+  u16 hdr_sz = g.hdr_sz;
   u32 next_tcp_seq = 0, tcp_seq = 0;
-  u32 data_size = vlib_buffer_length_in_chain (vm, b) - hdr_sz;
-  u16 size =
-    clib_min (gso_size, vlib_buffer_get_default_data_size (vm) - hdr_sz);
-  u16 n_alloc = 0, n_bufs = ((data_size + size - 1) / size);
+  u32 data_size = g.data_size;
+  u32 size = g.size;
+  u32 n_alloc = 0, n_bufs = g.n_bufs;
   clib_ip_csum_t c = { .sum = 0, .odd = 0 };
   u8 *src_ptr, *dst_ptr;
   u16 src_left, dst_left, bytes_to_copy;
