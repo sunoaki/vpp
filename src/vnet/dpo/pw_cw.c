@@ -17,8 +17,12 @@ static pw_cw_dpo_t *
 pw_cw_dpo_alloc (void)
 {
     pw_cw_dpo_t *pwcw;
+    vlib_main_t *vm;
+    u8 did_barrier_sync;
 
+    dpo_pool_barrier_sync (vm, pw_cw_dpo_pool, did_barrier_sync);
     pool_get_aligned_zero(pw_cw_dpo_pool, pwcw, 8);
+    dpo_pool_barrier_release (vm, did_barrier_sync);
 
     return (pwcw);
 }
