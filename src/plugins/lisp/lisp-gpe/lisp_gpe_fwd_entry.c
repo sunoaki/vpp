@@ -1053,9 +1053,8 @@ lisp_gpe_nsh_update_fwding (lisp_gpe_fwd_entry_t * lfe)
 	  int hash;
 
 	  lb = load_balance_get (lfe->nsh.dpo.dpoi_index);
-	  hash = fid_addr_nsh (&lfe->key->rmt) % lb->lb_n_buckets;
-	  tmp =
-	    load_balance_get_bucket_i (lb, hash & lb->lb_n_buckets_minus_1);
+	  hash = fid_addr_nsh (&lfe->key->rmt) & lb->lb_n_buckets_minus_1;
+	  tmp = load_balance_get_bucket_i (lb, hash);
 
 	  dpo_copy (&dpo, tmp);
 	}
