@@ -227,6 +227,12 @@ ip6_ioam_analyse_hbh_trace_loopback (ioam_analyser_data_t * data,
 
   ptr = (u8 *) trace->elts;
   max_nodes = (u8) (size_of_all_traceopts / size_of_traceopt_per_node);
+
+  /* data_list_elts_left is read from the packet, so it can exceed the
+   * number of records the option actually carries. */
+  if (PREDICT_FALSE (trace->data_list_elts_left > max_nodes))
+    goto end;
+
   num_nodes = max_nodes - trace->data_list_elts_left;
 
   for (i = 0; i < IOAM_MAX_PATHS_PER_FLOW; i++)
@@ -296,6 +302,12 @@ ip6_ioam_analyse_hbh_trace (ioam_analyser_data_t * data,
 
   ptr = (u8 *) trace->elts;
   max_nodes = (u8) (size_of_all_traceopts / size_of_traceopt_per_node);
+
+  /* data_list_elts_left is read from the packet, so it can exceed the
+   * number of records the option actually carries. */
+  if (PREDICT_FALSE (trace->data_list_elts_left > max_nodes))
+    goto DONE;
+
   num_nodes = max_nodes - trace->data_list_elts_left;
 
   for (i = 0; i < IOAM_MAX_PATHS_PER_FLOW; i++)

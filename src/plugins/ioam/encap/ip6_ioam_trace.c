@@ -19,6 +19,7 @@
 
 #include <ioam/lib-trace/trace_util.h>
 #include <ioam/lib-trace/trace_config.h>
+#include <ioam/ioam_option.h>
 #include <ioam/encap/ip6_ioam_trace.h>
 #include <ioam/udp-ping/udp_ping.h>
 #include <ioam/udp-ping/udp_ping_packet.h>
@@ -38,13 +39,15 @@ typedef union
 extern ip6_hop_by_hop_ioam_main_t ip6_hop_by_hop_ioam_main;
 extern ip6_main_t ip6_main;
 
-#define foreach_ip6_hop_by_hop_ioam_trace_stats                                \
-  _(PROCESSED, "Pkts with ip6 hop-by-hop trace options")                        \
-  _(PROFILE_MISS, "Pkts with ip6 hop-by-hop trace options but no profile set") \
-  _(UPDATED, "Pkts with trace updated")                                        \
-  _(FULL, "Pkts with trace options but no space")                              \
-  _(LOOPBACK, "Pkts with trace options Loopback")                              \
-  _(LOOPBACK_REPLY, "Pkts with trace options Loopback Reply")
+#define foreach_ip6_hop_by_hop_ioam_trace_stats                                                    \
+  _ (PROCESSED, "Pkts with ip6 hop-by-hop trace options")                                          \
+  _ (PROFILE_MISS, "Pkts with ip6 hop-by-hop trace options but no profile set")                    \
+  _ (UPDATED, "Pkts with trace updated")                                                           \
+  _ (FULL, "Pkts with trace options but no space")                                                 \
+  _ (UNKNOWN_TYPE, "Pkts with an unrecognised iOAM trace type")                                    \
+  _ (TRUNCATED, "Pkts with trace data outside the trace option")                                   \
+  _ (LOOPBACK, "Pkts with trace options Loopback")                                                 \
+  _ (LOOPBACK_REPLY, "Pkts with trace options Loopback Reply")
 
 static char *ip6_hop_by_hop_ioam_trace_stats_strings[] = {
 #define _(sym,string) string,
@@ -247,10 +250,12 @@ ip6_hbh_ioam_trace_data_list_handler (vlib_buffer_t * b, ip6_header_t * ip,
 				      ip6_hop_by_hop_option_t * opt)
 {
   ip6_hop_by_hop_ioam_main_t *hm = &ip6_hop_by_hop_ioam_main;
-  u8 elt_index = 0;
   ioam_trace_option_t *trace = (ioam_trace_option_t *) opt;
-  u32 adj_index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-  ip_adjacency_t *adj = adj_get (adj_index);
+  u8 trace_type = trace->trace_hdr.ioam_trace_type;
+  u8 elts_left = trace->trace_hdr.data_list_elts_left;
+  u8 trace_data_size = fetch_trace_data_size (trace_type);
+  u32 elt_index, elt_offset, elt_bytes;
+  u8 *buffer_end = vlib_buffer_get_current (b) + b->current_length;
   time_u64_t time_u64;
   u32 *elt;
   int rv = 0;
@@ -266,7 +271,7 @@ ip6_hbh_ioam_trace_data_list_handler (vlib_buffer_t * b, ip6_header_t * ip,
     }
 
   /* Don't trace loopback reply packets */
-  if (trace->trace_hdr.ioam_trace_type & BIT_LOOPBACK_REPLY)
+  if (trace_type & BIT_LOOPBACK_REPLY)
     {
       ip6_ioam_trace_stats_increment_counter (IP6_IOAM_TRACE_LOOPBACK_REPLY,
 					      1);
@@ -275,65 +280,84 @@ ip6_hbh_ioam_trace_data_list_handler (vlib_buffer_t * b, ip6_header_t * ip,
 
   time_u64.as_u64 = 0;
 
-  if (PREDICT_TRUE (trace->trace_hdr.data_list_elts_left))
-    {
-      trace->trace_hdr.data_list_elts_left--;
-      /* fetch_trace_data_size returns in bytes. Convert it to 4-bytes
-       * to skip to this node's location.
-       */
-      elt_index =
-	trace->trace_hdr.data_list_elts_left *
-	fetch_trace_data_size (trace->trace_hdr.ioam_trace_type) / 4;
-      elt = &trace->trace_hdr.elts[elt_index];
-      if (trace->trace_hdr.ioam_trace_type & BIT_TTL_NODEID)
-	{
-	  *elt =
-	    clib_host_to_net_u32 ((ip->hop_limit << 24) | profile->node_id);
-	  elt++;
-	}
-
-      if (trace->trace_hdr.ioam_trace_type & BIT_ING_INTERFACE)
-	{
-	  *elt =
-	    (vnet_buffer (b)->sw_if_index[VLIB_RX] & 0xFFFF) << 16 |
-	    (adj->rewrite_header.sw_if_index & 0xFFFF);
-	  *elt = clib_host_to_net_u32 (*elt);
-	  elt++;
-	}
-
-      if (trace->trace_hdr.ioam_trace_type & BIT_TIMESTAMP)
-	{
-	  /* Send least significant 32 bits */
-	  f64 time_f64 =
-	    (f64) (((f64) hm->unix_time_0) +
-		   (vlib_time_now (hm->vlib_main) - hm->vlib_time_0));
-
-	  time_u64.as_u64 = time_f64 * trace_tsp_mul[profile->trace_tsp];
-	  *elt = clib_host_to_net_u32 (time_u64.as_u32[0]);
-	  elt++;
-	}
-
-      if (trace->trace_hdr.ioam_trace_type & BIT_APPDATA)
-	{
-	  /* $$$ set elt0->app_data */
-	  *elt = clib_host_to_net_u32 (profile->app_data);
-	  elt++;
-	}
-
-
-      if (PREDICT_FALSE (trace->trace_hdr.ioam_trace_type & BIT_LOOPBACK))
-	{
-	  /* if loopback flag set then copy the packet
-	   * and send it back to source */
-	  ip6_hbh_ioam_loopback_handler (b, ip, trace);
-	}
-
-      ip6_ioam_trace_stats_increment_counter (IP6_IOAM_TRACE_UPDATED, 1);
-    }
-  else
+  if (PREDICT_FALSE (!elts_left))
     {
       ip6_ioam_trace_stats_increment_counter (IP6_IOAM_TRACE_FULL, 1);
+      return (rv);
     }
+
+  /*
+   * This node's record sits elts_left - 1 trace data units into the option,
+   * past the two bytes holding trace type and remaining element count. The
+   * element count and trace type are read from the packet, so the resulting
+   * span is checked against the length the option declares and against the
+   * buffer before anything is stored. fetch_trace_data_size returns bytes,
+   * and zero for a trace type this build does not record.
+   */
+  if (PREDICT_FALSE (!trace_data_size))
+    {
+      ip6_ioam_trace_stats_increment_counter (IP6_IOAM_TRACE_UNKNOWN_TYPE, 1);
+      return (-1);
+    }
+
+  elt_index = (u32) (elts_left - 1) * trace_data_size / sizeof (u32);
+  elt_offset = sizeof (ioam_trace_hdr_t) + elt_index * sizeof (u32);
+  elt_bytes = ioam_trace_elt_words (trace_type) * sizeof (u32);
+
+  if (PREDICT_FALSE (!ioam_option_fits (opt, trace->hdr.length, buffer_end, elt_offset, elt_bytes)))
+    {
+      ip6_ioam_trace_stats_increment_counter (IP6_IOAM_TRACE_TRUNCATED, 1);
+      return (-1);
+    }
+
+  trace->trace_hdr.data_list_elts_left = elts_left - 1;
+  elt = &trace->trace_hdr.elts[elt_index];
+
+  if (trace_type & BIT_TTL_NODEID)
+    {
+      *elt = clib_host_to_net_u32 ((ip->hop_limit << 24) | profile->node_id);
+      elt++;
+    }
+
+  if (trace_type & BIT_ING_INTERFACE)
+    {
+      u32 adj_index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+      u16 egress_sw_if_index = 0;
+
+      if (PREDICT_TRUE (adj_index != ADJ_INDEX_INVALID))
+	egress_sw_if_index = adj_get (adj_index)->rewrite_header.sw_if_index;
+
+      *elt = (vnet_buffer (b)->sw_if_index[VLIB_RX] & 0xFFFF) << 16 | (egress_sw_if_index & 0xFFFF);
+      *elt = clib_host_to_net_u32 (*elt);
+      elt++;
+    }
+
+  if (trace_type & BIT_TIMESTAMP)
+    {
+      /* Send least significant 32 bits */
+      f64 time_f64 =
+	(f64) (((f64) hm->unix_time_0) + (vlib_time_now (hm->vlib_main) - hm->vlib_time_0));
+
+      time_u64.as_u64 = time_f64 * trace_tsp_mul[profile->trace_tsp];
+      *elt = clib_host_to_net_u32 (time_u64.as_u32[0]);
+      elt++;
+    }
+
+  if (trace_type & BIT_APPDATA)
+    {
+      /* $$$ set elt0->app_data */
+      *elt = clib_host_to_net_u32 (profile->app_data);
+      elt++;
+    }
+
+  if (PREDICT_FALSE (trace_type & BIT_LOOPBACK))
+    {
+      /* if loopback flag set then copy the packet
+       * and send it back to source */
+      ip6_hbh_ioam_loopback_handler (b, ip, trace);
+    }
+
+  ip6_ioam_trace_stats_increment_counter (IP6_IOAM_TRACE_UPDATED, 1);
   return (rv);
 }
 
@@ -342,6 +366,7 @@ ip6_hbh_ioam_trace_data_list_trace_handler (u8 * s,
 					    ip6_hop_by_hop_option_t * opt)
 {
   ioam_trace_option_t *trace;
+  u8 trace_option_len = opt->length;
   u8 trace_data_size_in_words = 0;
   u32 *elt;
   int elt_index = 0;
@@ -351,12 +376,23 @@ ip6_hbh_ioam_trace_data_list_trace_handler (u8 * s,
     format (s, "  Trace Type 0x%x , %d elts left\n",
 	    trace->trace_hdr.ioam_trace_type,
 	    trace->trace_hdr.data_list_elts_left);
+
+  /*
+   * The data area follows the two bytes holding trace type and remaining
+   * element count. An unrecognised trace type yields no element size, which
+   * would leave the loop below stepping past the option forever.
+   */
+  if (trace_option_len < sizeof (ioam_trace_hdr_t))
+    return (s);
+
   trace_data_size_in_words =
     fetch_trace_data_size (trace->trace_hdr.ioam_trace_type) / 4;
+  if (PREDICT_FALSE (!trace_data_size_in_words))
+    return (s);
+
   elt = &trace->trace_hdr.elts[0];
-  while ((u8 *) elt <
-	 ((u8 *) (&trace->trace_hdr.elts[0]) + trace->hdr.length - 2
-	  /* -2 accounts for ioam_trace_type,elts_left */ ))
+  while ((u8 *) elt + trace_data_size_in_words * sizeof (u32) <=
+	 (u8 *) (&trace->trace_hdr.elts[0]) + trace_option_len - sizeof (ioam_trace_hdr_t))
     {
       s = format (s, "    [%d] %U\n", elt_index,
 		  format_ioam_data_list_element,

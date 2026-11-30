@@ -9,6 +9,7 @@
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/ip/ip.h>
 #include <ioam/export-common/ioam_export.h>
+#include <ioam/ioam_option.h>
 #include <ioam/encap/ip6_ioam_trace.h>
 #include <ioam/encap/ip6_ioam_pot.h>
 #include <ioam/lib-pot/pot_util.h>
@@ -353,9 +354,7 @@ ip6_ioam_analyse_hbh_trace_internal (u32 flow_id,
   ASSERT (data != NULL);
 
   (void) ip6_ioam_analyse_hbh_trace (data, &trace->trace_hdr, len,
-				     (trace->hdr.length - 2)
-				     /*ioam_trace_type,data_list_elts_left */
-    );
+				     ioam_trace_data_len (opt, trace->hdr.length, NULL));
   return 0;
 }
 
