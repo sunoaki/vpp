@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <poll.h>
 
 #ifdef __linux__
 #include <linux/netlink.h>
@@ -23,6 +24,54 @@ typedef struct
 {
   u8 *data;
 } vnet_netlink_msg_t;
+
+/* Upper bound on how long a caller may wait for the kernel to answer. The
+ * kernel answers these requests immediately, so reaching this bound means the
+ * reply is not coming and the wait must end with an error instead of blocking
+ * the caller, which can hold the worker barrier. */
+#define VNET_NETLINK_REPLY_TIMEOUT_MS 1000
+
+static u64
+vnet_netlink_monotonic_ns (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (u64) ts.tv_sec * 1000000000ULL + (u64) ts.tv_nsec;
+}
+
+/* The FreeBSD netlink socket rejects SO_RCVTIMEO, so the wait is bounded with
+ * poll() on the descriptor instead, on both platforms. Signals are caught
+ * without SA_RESTART, so an interrupted wait resumes within the same budget. */
+static clib_error_t *
+vnet_netlink_wait_reply (int sock)
+{
+  struct pollfd pfd = { .fd = sock, .events = POLLIN };
+  u64 deadline, now, remaining_ms;
+  int rv;
+
+  deadline = vnet_netlink_monotonic_ns () + VNET_NETLINK_REPLY_TIMEOUT_MS * 1000000ULL;
+
+  for (;;)
+    {
+      now = vnet_netlink_monotonic_ns ();
+      if (now >= deadline)
+	break;
+
+      /* Round up, so the final slice is never shorter than what remains. */
+      remaining_ms = (deadline - now + 999999) / 1000000;
+      rv = poll (&pfd, 1, (int) remaining_ms);
+      if (rv > 0)
+	return 0;
+      if (rv == 0)
+	break;
+      if (errno != EINTR)
+	return clib_error_return_unix (0, "poll");
+    }
+
+  return clib_error_return_code (0, ETIMEDOUT, 0, "no reply within %u ms",
+				 VNET_NETLINK_REPLY_TIMEOUT_MS);
+}
 
 static void
 vnet_netlink_msg_init (vnet_netlink_msg_t * m, u16 type, u16 flags,
@@ -82,8 +131,14 @@ vnet_netlink_msg_send (vnet_netlink_msg_t *m, vnet_netlink_msg_t **replies)
       goto done;
     }
 
+  if ((err = vnet_netlink_wait_reply (sock)))
+    goto done;
+
   if ((len = recv (sock, buf, sizeof (buf), 0)) == -1)
-    err = clib_error_return_unix (0, "recv");
+    {
+      err = clib_error_return_unix (0, "recv");
+      goto done;
+    }
 
   for (nh = (struct nlmsghdr *) buf; NLMSG_OK (nh, len);
        nh = NLMSG_NEXT (nh, len))
