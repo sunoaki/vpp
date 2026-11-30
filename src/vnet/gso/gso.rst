@@ -94,6 +94,14 @@ these values to chunk the payload appropriately.
 tunnel headers and ``outer_l4_hdr_offset`` will point to outer l4 header of the
 tunnel headers, if any.
 
+These fields can carry values chosen by a guest or by the sender of a tunneled
+packet, so the segmenting node does not trust them. It drops a GSO packet, and
+counts it under a dedicated error, when ``gso_size`` is zero or when the headers
+do not fit in the first buffer: an L4 offset that does not leave a whole TCP
+header in the first buffer, headers longer than that buffer, headers that fill a
+whole buffer, or no payload left after the headers. A dropped packet means the
+segmentation cannot produce a valid segment, so it must not reach the wire.
+
 Following are the helper functions used to set and clear the offload flags from
 ``vlib_buffer_t`` metadata:
 
