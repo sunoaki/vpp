@@ -72,6 +72,23 @@ frag_buffer_alloc (vlib_buffer_t * org_b, u32 * bi)
 }
 
 /*
+ * Payload bytes a fragment may carry for the given mtu, rounded down to a
+ * multiple of 8, or 0 when the mtu cannot hold the copied headers. Callers
+ * must reject a 0 result: a zero length fragment never advances the
+ * fragmentation loop.
+ */
+static u16
+ip_frag_max_payload (vlib_main_t *vm, u16 mtu, u16 head_bytes)
+{
+  u32 room = clib_min ((u32) mtu, vlib_buffer_get_default_data_size (vm));
+
+  if (room <= head_bytes)
+    return 0;
+
+  return (room - head_bytes) & ~0x7;
+}
+
+/*
  * Limitation: Does follow buffer chains in the packet to fragment,
  * but does not generate buffer chains. I.e. a fragment is always
  * contained with in a single buffer and limited to the max buffer
@@ -102,8 +119,6 @@ ip4_frag_do_fragment (vlib_main_t * vm, u32 from_bi, u16 mtu,
 
   rem = clib_net_to_host_u16 (ip4->length) - sizeof (ip4_header_t);
   head_bytes = sizeof (ip4_header_t) + l2unfragmentablesize;
-  max = (clib_min (mtu, vlib_buffer_get_default_data_size (vm)) - head_bytes) &
-	~0x7;
 
   if (rem >
       (vlib_buffer_length_in_chain (vm, from_b) - sizeof (ip4_header_t)))
@@ -120,6 +135,16 @@ ip4_frag_do_fragment (vlib_main_t * vm, u32 from_bi, u16 mtu,
       clib_host_to_net_u16 (IP4_HEADER_FLAG_DONT_FRAGMENT))
     {
       return IP_FRAG_ERROR_DONT_FRAGMENT_SET;
+    }
+
+  /*
+   * An mtu smaller than the copied headers leaves no room for payload;
+   * failing here keeps the fragmentation loop below from looping forever.
+   */
+  max = ip_frag_max_payload (vm, mtu, head_bytes);
+  if (max == 0)
+    {
+      return IP_FRAG_ERROR_CANT_FRAGMENT_HEADER;
     }
 
   if (ip4_is_fragment (ip4))
@@ -388,8 +413,6 @@ ip6_frag_do_fragment (vlib_main_t * vm, u32 from_bi, u16 mtu,
   head_bytes =
     (sizeof (ip6_header_t) + sizeof (ip6_frag_hdr_t) + l2unfragmentablesize);
   rem = clib_net_to_host_u16 (ip6->payload_length);
-  max = (clib_min (mtu, vlib_buffer_get_default_data_size (vm)) - head_bytes) &
-	~0x7;
 
   if (rem >
       (vlib_buffer_length_in_chain (vm, from_b) - sizeof (ip6_header_t)))
@@ -397,10 +420,25 @@ ip6_frag_do_fragment (vlib_main_t * vm, u32 from_bi, u16 mtu,
       return IP_FRAG_ERROR_MALFORMED;
     }
 
+  if (mtu < sizeof (ip6_header_t))
+    {
+      return IP_FRAG_ERROR_CANT_FRAGMENT_HEADER;
+    }
+
   /* TODO: Look through header chain for fragmentation header */
   if (ip6->protocol == IP_PROTOCOL_IPV6_FRAGMENTATION)
     {
       return IP_FRAG_ERROR_MALFORMED;
+    }
+
+  /*
+   * An mtu smaller than the copied headers leaves no room for payload;
+   * failing here keeps the fragmentation loop below from looping forever.
+   */
+  max = ip_frag_max_payload (vm, mtu, head_bytes);
+  if (max == 0)
+    {
+      return IP_FRAG_ERROR_CANT_FRAGMENT_HEADER;
     }
 
   u8 *from_data = (void *) (ip6 + 1);
