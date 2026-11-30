@@ -77,7 +77,10 @@ vnet_netlink_msg_send (vnet_netlink_msg_t *m, vnet_netlink_msg_t **replies)
     }
 
   if ((send (sock, m->data, vec_len (m->data), 0)) == -1)
-    err = clib_error_return_unix (0, "send");
+    {
+      err = clib_error_return_unix (0, "send");
+      goto done;
+    }
 
   if ((len = recv (sock, buf, sizeof (buf), 0)) == -1)
     err = clib_error_return_unix (0, "recv");
