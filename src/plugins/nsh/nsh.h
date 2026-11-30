@@ -132,6 +132,8 @@ typedef struct {
    * For API or CLI configuration and construct the rewrite buffer, invokes add_options() function.
    * In the encap node, i.e. when performing PUSH nsh header, invokes options() function.
    * In the swap node, i.e. when performing SWAP nsh header, invokes swap_options() function.
+   * The handler is given the room left in the rewrite vector behind the NSH base
+   * header and must refuse an option that does not fit in it.
    * In the decap node, i.e. when performing POP nsh header, invokes pop_options() function.
    */
   u8 options_size[MAX_MD2_OPTIONS];  /* sum of header and metadata */
@@ -139,9 +141,8 @@ typedef struct {
 					   u8 * opt_size);
   int (*options[MAX_MD2_OPTIONS]) (vlib_buffer_t * b,
                                    nsh_tlv_header_t * opt);
-  int (*swap_options[MAX_MD2_OPTIONS]) (vlib_buffer_t * b,
-                                        nsh_tlv_header_t * old_opt,
-					nsh_tlv_header_t * new_opt);
+  int (*swap_options[MAX_MD2_OPTIONS]) (vlib_buffer_t *b, nsh_tlv_header_t *old_opt,
+					nsh_tlv_header_t *new_opt, uword new_opt_room);
   int (*pop_options[MAX_MD2_OPTIONS]) (vlib_buffer_t * b,
 				       nsh_tlv_header_t * opt);
   u8 *(*trace[MAX_MD2_OPTIONS]) (u8 * s, nsh_tlv_header_t * opt);
@@ -246,21 +247,13 @@ typedef enum {
 #define MAX_NSH_HEADER_LEN  256
 #define MAX_NSH_OPTION_LEN  128
 
-int
-nsh_md2_register_option (u16 class,
-                      u8 type,
-                      u8 option_size,
-                      int add_options (u8 * opt,
-                                       u8 * opt_size),
-                      int options(vlib_buffer_t * b,
-                                  nsh_tlv_header_t * opt),
-                      int swap_options (vlib_buffer_t * b,
-				        nsh_tlv_header_t * old_opt,
-		                        nsh_tlv_header_t * new_opt),
-                      int pop_options (vlib_buffer_t * b,
-                                       nsh_tlv_header_t * opt),
-                      u8 * trace (u8 * s,
-                                  nsh_tlv_header_t * opt));
+int nsh_md2_register_option (u16 class, u8 type, u8 option_size,
+			     int add_options (u8 *opt, u8 *opt_size),
+			     int options (vlib_buffer_t *b, nsh_tlv_header_t *opt),
+			     int swap_options (vlib_buffer_t *b, nsh_tlv_header_t *old_opt,
+					       nsh_tlv_header_t *new_opt, uword new_opt_room),
+			     int pop_options (vlib_buffer_t *b, nsh_tlv_header_t *opt),
+			     u8 *trace (u8 *s, nsh_tlv_header_t *opt));
 
 typedef struct _nsh_main_placeholder
 {

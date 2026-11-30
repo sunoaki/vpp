@@ -18,19 +18,13 @@ nsh_main_t nsh_main;
 
 /* Uses network order's class and type to register */
 int
-nsh_md2_register_option (u16 class,
-			 u8 type,
-			 u8 option_size,
-			 int add_options (u8 * opt,
-					  u8 * opt_size),
-			 int options (vlib_buffer_t * b,
-				      nsh_tlv_header_t * opt),
-			 int swap_options (vlib_buffer_t * b,
-					   nsh_tlv_header_t * old_opt,
-					   nsh_tlv_header_t * new_opt),
-			 int pop_options (vlib_buffer_t * b,
-					  nsh_tlv_header_t * opt),
-			 u8 * trace (u8 * s, nsh_tlv_header_t * opt))
+nsh_md2_register_option (u16 class, u8 type, u8 option_size,
+			 int add_options (u8 *opt, u8 *opt_size),
+			 int options (vlib_buffer_t *b, nsh_tlv_header_t *opt),
+			 int swap_options (vlib_buffer_t *b, nsh_tlv_header_t *old_opt,
+					   nsh_tlv_header_t *new_opt, uword new_opt_room),
+			 int pop_options (vlib_buffer_t *b, nsh_tlv_header_t *opt),
+			 u8 *trace (u8 *s, nsh_tlv_header_t *opt))
 {
   nsh_main_t *nm = &nsh_main;
   nsh_option_map_by_key_t key, *key_copy;
