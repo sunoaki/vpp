@@ -142,6 +142,8 @@ ssvm_client_init_shm (ssvm_private_t * ssvm)
 	goto map_it;
     }
   clib_warning ("client timeout");
+  if (ssvm_fd >= 0)
+    close (ssvm_fd);
   return SSVM_API_ERROR_CLIENT_TIMEOUT;
 
 map_it:
@@ -203,7 +205,10 @@ ssvm_delete_shm (ssvm_private_t * ssvm)
   vec_free (ssvm->name);
 
   if (ssvm->is_server)
-    clib_mem_vm_unmap (ssvm->sh);
+    {
+      clib_mem_destroy_heap (ssvm->sh->heap);
+      clib_mem_vm_unmap (ssvm->sh);
+    }
   else
     munmap ((void *) ssvm->sh, ssvm->ssvm_size);
 }
@@ -302,6 +307,10 @@ ssvm_server_init_memfd (ssvm_private_t * memfd)
  * Subtly different than svm_client_init. The caller needs to acquire
  * a usable file descriptor for the memfd segment e.g. via
  * vppinfra/socket.c:default_socket_recvmsg
+ *
+ * Ownership of memfd->fd passes to this function: it closes the descriptor
+ * and sets memfd->fd to -1 if the attach fails, and ssvm_delete_memfd closes
+ * it otherwise. The caller must not close it after calling this.
  */
 int
 ssvm_client_init_memfd (ssvm_private_t * memfd)
@@ -316,6 +325,8 @@ ssvm_client_init_memfd (ssvm_private_t * memfd)
   if (!page_size)
     {
       clib_unix_warning ("page size unknown");
+      close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_MMAP;
     }
 
@@ -329,6 +340,7 @@ ssvm_client_init_memfd (ssvm_private_t * memfd)
     {
       clib_unix_warning ("client research mmap (fd %d)", memfd->fd);
       close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_MMAP;
     }
 
@@ -350,6 +362,7 @@ ssvm_client_init_memfd (ssvm_private_t * memfd)
     {
       clib_unix_warning ("client final mmap");
       close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_MMAP;
     }
 
@@ -363,7 +376,10 @@ ssvm_delete_memfd (ssvm_private_t * memfd)
 {
   vec_free (memfd->name);
   if (memfd->is_server)
-    clib_mem_vm_unmap (memfd->sh);
+    {
+      clib_mem_destroy_heap (memfd->sh->heap);
+      clib_mem_vm_unmap (memfd->sh);
+    }
   else
     munmap (memfd->sh, memfd->ssvm_size);
   close (memfd->fd);

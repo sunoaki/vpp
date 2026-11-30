@@ -47,9 +47,10 @@ static void
 vl_api_app_attach_reply_t_handler (vl_api_app_attach_reply_t * mp)
 {
   vcl_worker_t *wrk = vcl_worker_get (0);
-  u64 segment_handle;
+  u64 segment_handle = VCL_INVALID_SEGMENT_HANDLE;
   int *fds = 0, i, rv;
   u32 n_fds = 0;
+  u8 worker_seg_attached = 0, memfd_seg_attached = 0, fds_received = 0;
   char *segment_name = 0;
 
   if (mp->retval)
@@ -73,12 +74,15 @@ vl_api_app_attach_reply_t_handler (vl_api_app_attach_reply_t * mp)
       if (vl_socket_client_recv_fd_msg2 (&wrk->bapi_sock_ctx, fds, mp->n_fds,
 					 5))
 	goto failed;
+      fds_received = 1;
 
       if (mp->fd_flags & SESSION_FD_F_VPP_MQ_SEGMENT)
-	if (vcl_segment_attach (vcl_vpp_worker_segment_handle (0),
-				"vpp-mq-seg", SSVM_SEGMENT_MEMFD,
-				fds[n_fds++]))
-	  goto failed;
+	{
+	  if (vcl_segment_attach (vcl_vpp_worker_segment_handle (0), "vpp-mq-seg",
+				  SSVM_SEGMENT_MEMFD, fds[n_fds++]))
+	    goto failed;
+	  worker_seg_attached = 1;
+	}
 
       if (mp->fd_flags & SESSION_FD_F_MEMFD_SEGMENT)
 	{
@@ -89,6 +93,7 @@ vl_api_app_attach_reply_t_handler (vl_api_app_attach_reply_t * mp)
 	  vec_free (segment_name);
 	  if (rv != 0)
 	    goto failed;
+	  memfd_seg_attached = 1;
 	}
 
       vcl_segment_attach_mq (segment_handle, mp->app_mq, 0,
@@ -127,8 +132,20 @@ vl_api_app_attach_reply_t_handler (vl_api_app_attach_reply_t * mp)
 
 failed:
   wrk->bapi_app_state = STATE_APP_FAILED;
-  for (i = clib_max (n_fds - 1, 0); i < vec_len (fds); i++)
-    close (fds[i]);
+
+  /* A descriptor handed to vcl_segment_attach belongs to the segment it was
+   * attached to, which closes it when the segment is detached, and an attach
+   * that failed has closed its own descriptor. Only the segments attached
+   * above and the received descriptors no attach consumed are still owned
+   * here. */
+  if (memfd_seg_attached)
+    vcl_segment_detach (segment_handle);
+  if (worker_seg_attached)
+    vcl_segment_detach (vcl_vpp_worker_segment_handle (0));
+
+  if (fds_received)
+    for (i = n_fds; i < mp->n_fds; i++)
+      close (fds[i]);
   vec_free (fds);
 }
 
@@ -137,9 +154,11 @@ vl_api_app_worker_add_del_reply_t_handler (vl_api_app_worker_add_del_reply_t *
 					   mp)
 {
   int n_fds = 0, *fds = 0, i, rv;
-  u64 segment_handle;
+  u64 segment_handle = VCL_INVALID_SEGMENT_HANDLE;
+  u64 worker_seg_handle = VCL_INVALID_SEGMENT_HANDLE;
   vcl_worker_t *wrk;
   u32 wrk_index;
+  u8 worker_seg_attached = 0, memfd_seg_attached = 0, fds_received = 0;
   char *segment_name = 0;
 
   if (!mp->is_add)
@@ -161,6 +180,7 @@ vl_api_app_worker_add_del_reply_t_handler (vl_api_app_worker_add_del_reply_t *
   wrk->vpp_wrk_index = clib_net_to_host_u32 (mp->wrk_index);
   wrk->ctrl_mq = vcm->ctrl_mq;
 
+  worker_seg_handle = vcl_vpp_worker_segment_handle (wrk_index);
   segment_handle = clib_net_to_host_u64 (mp->segment_handle);
   if (segment_handle == VCL_INVALID_SEGMENT_HANDLE)
     {
@@ -174,12 +194,15 @@ vl_api_app_worker_add_del_reply_t_handler (vl_api_app_worker_add_del_reply_t *
       if (vl_socket_client_recv_fd_msg2 (&wrk->bapi_sock_ctx, fds, mp->n_fds,
 					 5))
 	goto failed;
+      fds_received = 1;
 
       if (mp->fd_flags & SESSION_FD_F_VPP_MQ_SEGMENT)
-	if (vcl_segment_attach (vcl_vpp_worker_segment_handle (wrk_index),
-				"vpp-worker-seg", SSVM_SEGMENT_MEMFD,
-				fds[n_fds++]))
-	  goto failed;
+	{
+	  if (vcl_segment_attach (worker_seg_handle, "vpp-worker-seg", SSVM_SEGMENT_MEMFD,
+				  fds[n_fds++]))
+	    goto failed;
+	  worker_seg_attached = 1;
+	}
 
       if (mp->fd_flags & SESSION_FD_F_MEMFD_SEGMENT)
 	{
@@ -190,6 +213,7 @@ vl_api_app_worker_add_del_reply_t_handler (vl_api_app_worker_add_del_reply_t *
 	  vec_free (segment_name);
 	  if (rv != 0)
 	    goto failed;
+	  memfd_seg_attached = 1;
 	}
 
       vcl_segment_attach_mq (segment_handle, mp->app_event_queue_address, 0,
@@ -220,8 +244,20 @@ vl_api_app_worker_add_del_reply_t_handler (vl_api_app_worker_add_del_reply_t *
 
 failed:
   wrk->bapi_app_state = STATE_APP_FAILED;
-  for (i = clib_max (n_fds - 1, 0); i < vec_len (fds); i++)
-    close (fds[i]);
+
+  /* A descriptor handed to vcl_segment_attach belongs to the segment it was
+   * attached to, which closes it when the segment is detached, and an attach
+   * that failed has closed its own descriptor. Only the segments attached
+   * above and the received descriptors no attach consumed are still owned
+   * here. */
+  if (memfd_seg_attached)
+    vcl_segment_detach (segment_handle);
+  if (worker_seg_attached)
+    vcl_segment_detach (worker_seg_handle);
+
+  if (fds_received)
+    for (i = n_fds; i < mp->n_fds; i++)
+      close (fds[i]);
   vec_free (fds);
 }
 
