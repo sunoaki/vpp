@@ -373,7 +373,7 @@ print_metric_v2 (FILE *stream, stat_segment_data_t *res)
     }
 }
 
-void
+int
 dump_metrics (FILE *stream, u8 **patterns, u8 v2, stat_client_main_t *shm)
 {
   stat_segment_data_t *res;
@@ -389,7 +389,7 @@ retry:
 	{
 	  fformat (stderr, "stat segment dump failed after %u attempts\n", attempts);
 	  vec_free (stats);
-	  return;
+	  return -1;
 	}
       vec_free (stats);
       stats = stat_segment_ls_r (patterns, shm);
@@ -404,4 +404,5 @@ retry:
 	print_metric_v1 (stream, &res[i]);
     }
   stat_segment_data_free (res);
+  return 0;
 }
