@@ -41,6 +41,8 @@ class TestDET44(VppTestCase):
     NAT_EVENT_SESSION_CREATE = 4
     NAT_EVENT_SESSION_DELETE = 5
 
+    VNET_API_ERROR_INVALID_PREFIX_LENGTH = -171
+
     # The NAT44 session data record: observationTimeMilliseconds, then the
     # template fields of nat_template_rewrite, 26 octets as NAT44_SESSION_CREATE_LEN
     # in src/plugins/nat/lib/ipfix_logging.c. Each entry is the information
@@ -807,6 +809,74 @@ class TestDET44(VppTestCase):
         self.assertEqual(in_plen, dsm.in_plen)
         self.assertEqual(out_addr, str(dsm.out_addr))
         self.assertEqual(out_plen, dsm.out_plen)
+
+    def add_det44_map_expecting_error(self, in_addr, in_plen, out_addr, out_plen):
+        """Add a map through the API and return the reply that refuses it.
+
+        The caller asserts on retval: the harness raises on any other
+        return value unless the call runs inside assert_negative_api_retval.
+        """
+        with self.vapi.assert_negative_api_retval():
+            reply = self.vapi.det44_add_del_map(
+                is_add=1,
+                in_addr=in_addr,
+                in_plen=in_plen,
+                out_addr=socket.inet_aton(out_addr),
+                out_plen=out_plen,
+            )
+        return reply
+
+    def test_map_rejects_inverted_prefix_lengths(self):
+        """A map with a longer inside than outside prefix is refused"""
+        in_addr = "172.16.255.0"
+        out_addr = "172.17.255.50"
+
+        # sharing_ratio is 2^(out_plen - in_plen), so this pair used to make
+        # it zero and divide by it while sizing ports_per_host.
+        reply = self.add_det44_map_expecting_error(in_addr, 32, out_addr, 24)
+        self.assertEqual(reply.retval, self.VNET_API_ERROR_INVALID_PREFIX_LENGTH)
+
+        # The refused map is not in the dump, and vpp still accepts a map
+        # whose inside prefix is not longer than the outside one.
+        self.assertEqual([], list(self.vapi.det44_map_dump()))
+        self.vapi.det44_add_del_map(
+            is_add=1,
+            in_addr=in_addr,
+            in_plen=24,
+            out_addr=socket.inet_aton(out_addr),
+            out_plen=32,
+        )
+        self.assertEqual(1, len(self.vapi.det44_map_dump()))
+
+    def test_map_rejects_unusable_prefix_lengths(self):
+        """A map that leaves no port per host or indexes past the mask is refused"""
+        in_addr = "172.16.255.0"
+        out_addr = "172.17.255.50"
+
+        # No port per host: 16 bits of outside range over 1 bit of inside
+        # range is one past the width the ratio still divides by, so
+        # ports_per_host would be 0 and the reverse lookup divides by it.
+        reply = self.add_det44_map_expecting_error(in_addr, 2, out_addr, 18)
+        self.assertEqual(reply.retval, self.VNET_API_ERROR_INVALID_PREFIX_LENGTH)
+
+        # A wide inside range sizes a session table past what a u32 offset
+        # addresses, so the map is refused instead of allocating it.
+        reply = self.add_det44_map_expecting_error(in_addr, 9, out_addr, 24)
+        self.assertEqual(reply.retval, self.VNET_API_ERROR_INVALID_PREFIX_LENGTH)
+
+        # An inside prefix of 0 or 1 shifts the sharing ratio by 32 or 31,
+        # which is undefined for the signed literal the ratio is built from.
+        reply = self.add_det44_map_expecting_error(in_addr, 1, out_addr, 1)
+        self.assertEqual(reply.retval, self.VNET_API_ERROR_INVALID_PREFIX_LENGTH)
+        reply = self.add_det44_map_expecting_error(in_addr, 0, out_addr, 0)
+        self.assertEqual(reply.retval, self.VNET_API_ERROR_INVALID_PREFIX_LENGTH)
+
+        # An outside prefix beyond the 32-bit address range indexes past
+        # ip4_main.fib_masks, which holds 33 entries.
+        reply = self.add_det44_map_expecting_error(in_addr, 24, out_addr, 33)
+        self.assertEqual(reply.retval, self.VNET_API_ERROR_INVALID_PREFIX_LENGTH)
+
+        self.assertEqual([], list(self.vapi.det44_map_dump()))
 
     def test_set_timeouts(self):
         """Set deterministic NAT timeouts"""
