@@ -1372,6 +1372,16 @@ quic_quicly_process_one_rx_dgram (quic_ctx_t *ctx, quicly_context_t *quicly_ctx,
   quic_quicly_rx_packet_ctx_t *pctx;
   quic_quicly_main_t *qqm = &quic_quicly_main;
 
+  /* data_length is the payload length advertised in the received IP/UDP headers, so it is peer
+   * controlled and may exceed the size of dctx->data. Drop such datagrams instead of letting
+   * svm_fifo_peek write past the end of the buffer. */
+  if (PREDICT_FALSE (data_length > sizeof (dctx->data)))
+    {
+      QUIC_DBG (2, "RX datagram too big: %u > %u", data_length, (u32) sizeof (dctx->data));
+      quic_increment_counter (qqm->qm, QUIC_ERROR_PACKET_DROP, 1);
+      return 1;
+    }
+
   rv = svm_fifo_peek (rx_fifo, fifo_offset, data_length, dctx->data);
   ASSERT (rv == data_length);
 
