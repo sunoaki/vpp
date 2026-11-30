@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include <unistd.h>
+#include <sched.h>
 #include <vlib/counter_types.h>
 #include <time.h>
 #include <stdbool.h>
@@ -82,12 +83,21 @@ typedef struct
   uint64_t epoch;
 } stat_segment_access_t;
 
+/*
+ * Upper bound on the time spent waiting for an in-progress segment update
+ * when no timeout is set with stat_segment_set_timeout_nsec().
+ */
+#define STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC (1ULL * 1000ULL * 1000ULL * 1000ULL)
+
+#define STAT_SEGMENT_ACCESS_OK	    0
+#define STAT_SEGMENT_ACCESS_TIMEOUT -1
+
 static inline uint64_t
 _time_now_nsec (void)
 {
   struct timespec ts;
-  clock_gettime (CLOCK_REALTIME, &ts);
-  return 1e9 * ts.tv_sec + ts.tv_nsec;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
 
 static inline void *
@@ -101,36 +111,40 @@ stat_segment_adjust (stat_client_main_t * sm, void *data)
 }
 
 /*
- * Returns 0 on success, -1 on failure (timeout)
+ * Wait for any in-progress segment update to complete.
+ *
+ * Returns 0 on success, or STAT_SEGMENT_ACCESS_TIMEOUT if the wait exceeded
+ * the timeout set with stat_segment_set_timeout_nsec(), or
+ * STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC when no timeout was set. On timeout the
+ * directory vector is left untouched and the caller must not use it.
  */
 static inline int
 stat_segment_access_start (stat_segment_access_t * sa,
 			   stat_client_main_t * sm)
 {
   vlib_stats_shared_header_t *shared_header = sm->shared_header;
-  uint64_t max_time;
+  uint64_t timeout, max_time;
 
   sa->epoch = shared_header->epoch;
-  if (sm->timeout)
+  if (shared_header->in_progress != 0)
     {
-      max_time = _time_now_nsec () + sm->timeout;
-      while (shared_header->in_progress != 0 && _time_now_nsec () < max_time)
-	;
-    }
-  else
-    {
+      timeout = sm->timeout ? sm->timeout : STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC;
+      max_time = _time_now_nsec () + timeout;
       while (shared_header->in_progress != 0)
-	;
+	{
+	  if (_time_now_nsec () >= max_time)
+	    return STAT_SEGMENT_ACCESS_TIMEOUT;
+	  sched_yield ();
+	}
     }
   sm->directory_vector = (vlib_stats_entry_t *) stat_segment_adjust (
     sm, (void *) sm->shared_header->directory_vector);
-  if (sm->timeout)
-    return _time_now_nsec () < max_time ? 0 : -1;
-  return 0;
+  return STAT_SEGMENT_ACCESS_OK;
 }
 
 /*
  * set maximum number of nano seconds to wait for in_progress state
+ * a timeout of 0 selects STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC
  */
 static inline void
 stat_segment_set_timeout_nsec (stat_client_main_t * sm, uint64_t timeout)
@@ -140,6 +154,7 @@ stat_segment_set_timeout_nsec (stat_client_main_t * sm, uint64_t timeout)
 
 /*
  * set maximum number of nano seconds to wait for in_progress state
+ * a timeout of 0 selects STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC
  * this function can be called directly by module using shared stat
  * segment
  */
