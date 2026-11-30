@@ -499,14 +499,13 @@ vl_api_lb_as_dump_t_handler
 }
 
 static void
-vl_api_lb_flush_vip_t_handler
-(vl_api_lb_flush_vip_t * mp)
+vl_api_lb_flush_vip_t_handler (vl_api_lb_flush_vip_t *mp)
 {
   lb_main_t *lbm = &lb_main;
   int rv = 0;
   ip46_address_t vip_prefix;
   u32 vip_index;
-  vl_api_lb_flush_vip_reply_t * rmp;
+  vl_api_lb_flush_vip_reply_t *rmp;
 
   if (mp->port == 0)
     {
@@ -517,10 +516,13 @@ vl_api_lb_flush_vip_t_handler
   u8 plen = mp->pfx.len + (mp->pfx.address.af == ADDRESS_IP4 ? 96 : 0);
 
   rv = lb_vip_find_index (&vip_prefix, plen, mp->protocol, ntohs (mp->port), &vip_index);
+  if (rv)
+    goto done;
 
-  rv = lb_flush_vip_as(vip_index, ~0);
+  rv = lb_flush_vip_as (vip_index, ~0);
 
- REPLY_MACRO (VL_API_LB_FLUSH_VIP_REPLY);
+done:
+  REPLY_MACRO (VL_API_LB_FLUSH_VIP_REPLY);
 }
 
 static void vl_api_lb_add_del_intf_nat4_t_handler

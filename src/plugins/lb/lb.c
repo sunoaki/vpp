@@ -284,73 +284,79 @@ static int lb_pseudorand_compare(void *a, void *b)
   return memcmp(&asa->address, &asb->address, sizeof(asb->address));
 }
 
-static void lb_vip_garbage_collection(lb_vip_t *vip)
+static void
+lb_vip_garbage_collection (lb_vip_t *vip)
 {
   lb_main_t *lbm = &lb_main;
   lb_snat4_key_t m_key4;
   clib_bihash_kv_8_8_t kv4, value4;
   lb_snat6_key_t m_key6;
   clib_bihash_kv_24_8_t kv6, value6;
-  lb_snat_mapping_t *m = 0;
   CLIB_SPINLOCK_ASSERT_LOCKED (&lbm->writer_lock);
 
-  u32 now = (u32) vlib_time_now(vlib_get_main());
-  if (!clib_u32_loop_gt(now, vip->last_garbage_collection + LB_GARBAGE_RUN))
+  u32 now = (u32) vlib_time_now (vlib_get_main ());
+  if (!clib_u32_loop_gt (now, vip->last_garbage_collection + LB_GARBAGE_RUN))
     return;
 
   vip->last_garbage_collection = now;
   lb_as_t *as;
   u32 *as_index;
-  pool_foreach (as_index, vip->as_indexes) {
+  pool_foreach (as_index, vip->as_indexes)
+    {
       as = &lbm->ass[*as_index];
-      if (!(as->flags & LB_AS_FLAGS_USED) && //Not used
-          clib_u32_loop_gt(now, as->last_used + LB_CONCURRENCY_TIMEOUT) &&
-          (vlib_refcount_get(&lbm->as_refcount, as - lbm->ass) == 0))
-        { //Not referenced
+      if (!(as->flags & LB_AS_FLAGS_USED) && // Not used
+	  clib_u32_loop_gt (now, as->last_used + LB_CONCURRENCY_TIMEOUT) &&
+	  (vlib_refcount_get (&lbm->as_refcount, as - lbm->ass) == 0))
+	{ // Not referenced
 
-          if (lb_vip_is_nat4_port(vip)) {
-              m_key4.addr = as->address.ip4;
-              m_key4.port = vip->encap_args.target_port;
-              m_key4.protocol = 0;
-              m_key4.fib_index = 0;
+	  if (lb_vip_is_nat4_port (vip))
+	    {
+	      lb_snat_mapping_t *m = 0;
+	      m_key4.addr = as->address.ip4;
+	      m_key4.port = vip->encap_args.target_port;
+	      m_key4.protocol = 0;
+	      m_key4.fib_index = 0;
 
-              kv4.key = m_key4.as_u64;
-              if(!clib_bihash_search_8_8(&lbm->mapping_by_as4, &kv4, &value4))
-                m = pool_elt_at_index (lbm->snat_mappings, value4.value);
-              ASSERT (m);
+	      kv4.key = m_key4.as_u64;
+	      if (!clib_bihash_search_8_8 (&lbm->mapping_by_as4, &kv4, &value4))
+		m = pool_elt_at_index (lbm->snat_mappings, value4.value);
+	      if (m)
+		{
+		  kv4.value = m - lbm->snat_mappings;
+		  clib_bihash_add_del_8_8 (&lbm->mapping_by_as4, &kv4, 0);
+		  pool_put (lbm->snat_mappings, m);
+		}
+	    }
+	  else if (lb_vip_is_nat6_port (vip))
+	    {
+	      lb_snat_mapping_t *m = 0;
+	      m_key6.addr.as_u64[0] = as->address.ip6.as_u64[0];
+	      m_key6.addr.as_u64[1] = as->address.ip6.as_u64[1];
+	      m_key6.port = vip->encap_args.target_port;
+	      m_key6.protocol = 0;
+	      m_key6.fib_index = 0;
 
-              kv4.value = m - lbm->snat_mappings;
-              clib_bihash_add_del_8_8(&lbm->mapping_by_as4, &kv4, 0);
-              pool_put (lbm->snat_mappings, m);
-          } else if (lb_vip_is_nat6_port(vip)) {
-              m_key6.addr.as_u64[0] = as->address.ip6.as_u64[0];
-              m_key6.addr.as_u64[1] = as->address.ip6.as_u64[1];
-              m_key6.port = vip->encap_args.target_port;
-              m_key6.protocol = 0;
-              m_key6.fib_index = 0;
+	      kv6.key[0] = m_key6.as_u64[0];
+	      kv6.key[1] = m_key6.as_u64[1];
+	      kv6.key[2] = m_key6.as_u64[2];
 
-              kv6.key[0] = m_key6.as_u64[0];
-              kv6.key[1] = m_key6.as_u64[1];
-              kv6.key[2] = m_key6.as_u64[2];
+	      if (!clib_bihash_search_24_8 (&lbm->mapping_by_as6, &kv6, &value6))
+		m = pool_elt_at_index (lbm->snat_mappings, value6.value);
+	      if (m)
+		{
+		  kv6.value = m - lbm->snat_mappings;
+		  clib_bihash_add_del_24_8 (&lbm->mapping_by_as6, &kv6, 0);
+		  pool_put (lbm->snat_mappings, m);
+		}
+	    }
+	  fib_entry_child_remove (as->next_hop_fib_entry_index, as->next_hop_child_index);
+	  fib_table_entry_delete_index (as->next_hop_fib_entry_index, FIB_SOURCE_RR);
+	  as->next_hop_fib_entry_index = FIB_NODE_INDEX_INVALID;
 
-              if (!clib_bihash_search_24_8 (&lbm->mapping_by_as6, &kv6, &value6))
-                m = pool_elt_at_index (lbm->snat_mappings, value6.value);
-              ASSERT (m);
-
-              kv6.value = m - lbm->snat_mappings;
-              clib_bihash_add_del_24_8(&lbm->mapping_by_as6, &kv6, 0);
-              pool_put (lbm->snat_mappings, m);
-          }
-          fib_entry_child_remove(as->next_hop_fib_entry_index,
-                                as->next_hop_child_index);
-          fib_table_entry_delete_index(as->next_hop_fib_entry_index,
-                                       FIB_SOURCE_RR);
-          as->next_hop_fib_entry_index = FIB_NODE_INDEX_INVALID;
-
-          pool_put(vip->as_indexes, as_index);
-          pool_put(lbm->ass, as);
-        }
-  }
+	  pool_put (vip->as_indexes, as_index);
+	  pool_put (lbm->ass, as);
+	}
+    }
 }
 
 void lb_garbage_collection()
@@ -1051,36 +1057,39 @@ static int lb_vip_del_port_filter(lb_main_t *lbm, lb_vip_t *vip)
 /**
  * Deletes the adjacency associated with the VIP
  */
-static void lb_vip_del_adjacency(lb_main_t *lbm, lb_vip_t *vip)
+static void
+lb_vip_del_adjacency (lb_main_t *lbm, lb_vip_t *vip)
 {
   fib_prefix_t pfx = {};
   u32 vip_idx = 0;
+
+  /* This must be called with the lock owned; the caller releases it. */
+  CLIB_SPINLOCK_ASSERT_LOCKED (&lbm->writer_lock);
 
   if (vip->port != 0)
     {
       /* If this vip adjacency is used by other per-port vip,
        * no need to del this adjacency. */
-      if (!lb_vip_port_find_diff_port(&(vip->prefix), vip->plen,
-                                      vip->protocol, vip->port, &vip_idx))
-        {
-          lb_put_writer_lock();
-          return;
-        }
+      if (!lb_vip_port_find_diff_port (&(vip->prefix), vip->plen, vip->protocol, vip->port,
+				       &vip_idx))
+	return;
 
       /* Return vip_prefix_index for per-port vip */
-      lb_vip_prefix_index_free(lbm, vip->vip_prefix_index);
-
+      lb_vip_prefix_index_free (lbm, vip->vip_prefix_index);
     }
 
-  if (lb_vip_is_ip4(vip->type)) {
+  if (lb_vip_is_ip4 (vip->type))
+    {
       pfx.fp_addr.ip4 = vip->prefix.ip4;
       pfx.fp_len = vip->plen - 96;
       pfx.fp_proto = FIB_PROTOCOL_IP4;
-  } else {
+    }
+  else
+    {
       pfx.fp_addr.ip6 = vip->prefix.ip6;
       pfx.fp_len = vip->plen;
       pfx.fp_proto = FIB_PROTOCOL_IP6;
-  }
+    }
   fib_table_entry_special_remove(0, &pfx, lb_fib_src);
 }
 
