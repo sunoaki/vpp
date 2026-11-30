@@ -48,14 +48,41 @@ format_virtio_input_trace (u8 * s, va_list * args)
   return s;
 }
 
-static_always_inline void
-virtio_needs_csum (vlib_buffer_t *b0, vnet_virtio_net_hdr_v1_t *hdr,
-		   u8 *l4_proto, u8 *l4_hdr_sz)
+/*
+ * Returns 0 when the header offsets the peer reported do not fit in the
+ * payload, in which case the buffer must be dropped instead of handed to the
+ * checksum and GSO helpers, which trust those offsets.
+ */
+static_always_inline u8
+virtio_needs_csum (vlib_buffer_t *b0, vnet_virtio_net_hdr_v1_t *hdr, u16 len, u8 *l4_proto,
+		   u8 *l4_hdr_sz)
 {
+  u16 l4_hdr_offset = 0;
+
   if (hdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)
     {
       u16 ethertype = 0, l2hdr_sz = 0;
       vnet_buffer_oflags_t oflags = 0;
+
+      /*
+       * The peer names the checksum location itself in csum_start and
+       * csum_offset. Both are u16 fields taken straight from the peer, so
+       * neither may reach the payload, and the whole 16-bit checksum field
+       * at csum_start + csum_offset must fit. The sum is formed in an int so
+       * two large values cannot wrap back into range.
+       */
+      if (PREDICT_FALSE (hdr->csum_start >= len || hdr->csum_offset >= len ||
+			 hdr->csum_start + hdr->csum_offset + sizeof (u16) > len))
+	return 0;
+
+      /*
+       * Every offset below is chosen by the peer through the length of the
+       * layer before it: the VLAN tags set l2hdr_sz, the IPv4 IHL sets the
+       * L4 offset and the TCP data offset sets the L4 header size. Check
+       * each one against the payload before the next header is read.
+       */
+      if (PREDICT_FALSE (len < sizeof (ethernet_header_t)))
+	return 0;
 
       ethernet_header_t *eh = (ethernet_header_t *) b0->data;
       ethertype = clib_net_to_host_u16 (eh->type);
@@ -65,11 +92,15 @@ virtio_needs_csum (vlib_buffer_t *b0, vnet_virtio_net_hdr_v1_t *hdr,
 	{
 	  ethernet_vlan_header_t *vlan = (ethernet_vlan_header_t *) (eh + 1);
 
+	  if (PREDICT_FALSE (len < l2hdr_sz + sizeof (*vlan)))
+	    return 0;
 	  ethertype = clib_net_to_host_u16 (vlan->type);
 	  l2hdr_sz += sizeof (*vlan);
 	  if (ethertype == ETHERNET_TYPE_VLAN)
 	    {
 	      vlan++;
+	      if (PREDICT_FALSE (len < l2hdr_sz + sizeof (*vlan)))
+		return 0;
 	      ethertype = clib_net_to_host_u16 (vlan->type);
 	      l2hdr_sz += sizeof (*vlan);
 	    }
@@ -80,8 +111,16 @@ virtio_needs_csum (vlib_buffer_t *b0, vnet_virtio_net_hdr_v1_t *hdr,
 
       if (PREDICT_TRUE (ethertype == ETHERNET_TYPE_IP4))
 	{
-	  ip4_header_t *ip4 = (ip4_header_t *) (b0->data + l2hdr_sz);
-	  vnet_buffer (b0)->l4_hdr_offset = l2hdr_sz + ip4_header_bytes (ip4);
+	  ip4_header_t *ip4;
+
+	  if (PREDICT_FALSE (len < l2hdr_sz + sizeof (ip4_header_t)))
+	    return 0;
+	  ip4 = (ip4_header_t *) (b0->data + l2hdr_sz);
+	  l4_hdr_offset = l2hdr_sz + ip4_header_bytes (ip4);
+	  if (PREDICT_FALSE (l4_hdr_offset < l2hdr_sz + sizeof (ip4_header_t) ||
+			     l4_hdr_offset > len))
+	    return 0;
+	  vnet_buffer (b0)->l4_hdr_offset = l4_hdr_offset;
 	  *l4_proto = ip4->protocol;
 	  oflags |= VNET_BUFFER_OFFLOAD_F_IP_CKSUM;
 	  b0->flags |=
@@ -91,8 +130,15 @@ virtio_needs_csum (vlib_buffer_t *b0, vnet_virtio_net_hdr_v1_t *hdr,
 	}
       else if (PREDICT_TRUE (ethertype == ETHERNET_TYPE_IP6))
 	{
-	  ip6_header_t *ip6 = (ip6_header_t *) (b0->data + l2hdr_sz);
-	  vnet_buffer (b0)->l4_hdr_offset = l2hdr_sz + sizeof (ip6_header_t);
+	  ip6_header_t *ip6;
+
+	  if (PREDICT_FALSE (len < l2hdr_sz + sizeof (ip6_header_t)))
+	    return 0;
+	  ip6 = (ip6_header_t *) (b0->data + l2hdr_sz);
+	  l4_hdr_offset = l2hdr_sz + sizeof (ip6_header_t);
+	  if (PREDICT_FALSE (l4_hdr_offset > len))
+	    return 0;
+	  vnet_buffer (b0)->l4_hdr_offset = l4_hdr_offset;
 	  /* FIXME IPv6 EH traversal */
 	  *l4_proto = ip6->protocol;
 	  b0->flags |= (VNET_BUFFER_F_IS_IP6 |
@@ -102,19 +148,31 @@ virtio_needs_csum (vlib_buffer_t *b0, vnet_virtio_net_hdr_v1_t *hdr,
 	}
       if (*l4_proto == IP_PROTOCOL_TCP)
 	{
+	  tcp_header_t *tcp;
+	  u16 tcp_hdr_sz;
+
+	  if (PREDICT_FALSE (len - l4_hdr_offset < sizeof (tcp_header_t)))
+	    return 0;
+	  tcp = (tcp_header_t *) (b0->data + l4_hdr_offset);
+	  tcp_hdr_sz = tcp_header_bytes (tcp);
+	  if (PREDICT_FALSE (tcp_hdr_sz < sizeof (tcp_header_t) ||
+			     tcp_hdr_sz > len - l4_hdr_offset))
+	    return 0;
 	  oflags |= VNET_BUFFER_OFFLOAD_F_TCP_CKSUM;
-	  tcp_header_t *tcp =
-	    (tcp_header_t *) (b0->data + vnet_buffer (b0)->l4_hdr_offset);
-	  *l4_hdr_sz = tcp_header_bytes (tcp);
+	  *l4_hdr_sz = tcp_hdr_sz;
 	}
       else if (*l4_proto == IP_PROTOCOL_UDP)
 	{
+	  if (PREDICT_FALSE (len - l4_hdr_offset < sizeof (udp_header_t)))
+	    return 0;
 	  oflags |= VNET_BUFFER_OFFLOAD_F_UDP_CKSUM;
 	  *l4_hdr_sz = sizeof (udp_header_t);
 	}
       if (oflags)
 	vnet_buffer_offload_flags_set (b0, oflags);
     }
+
+  return 1;
 }
 
 static_always_inline void
@@ -280,6 +338,7 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		}
 	    }
 	  u8 l4_proto = 0, l4_hdr_sz = 0;
+	  u8 drop_packet = 0;
 	  u16 num_buffers = 1;
 	  vnet_virtio_net_hdr_v1_t *hdr;
 	  u16 slot = virtio_get_slot_id (vring, packed, last, mask);
@@ -294,10 +353,19 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  b0->current_data = 0;
 	  b0->current_length = len;
 
-	  if (checksum_offload_enabled)
-	    virtio_needs_csum (b0, hdr, &l4_proto, &l4_hdr_sz);
+	  /*
+	   * len is the length the peer reported it wrote minus the virtio-net
+	   * header. It is not a length of the buffer, so the header parse below
+	   * caps it at the data area: a report larger than the buffer would
+	   * otherwise place the header offsets past the end of the data.
+	   */
+	  u16 parse_len = clib_min (len, vlib_buffer_get_default_data_size (vm));
 
-	  if (gso_enabled)
+	  if (checksum_offload_enabled &&
+	      PREDICT_FALSE (!virtio_needs_csum (b0, hdr, parse_len, &l4_proto, &l4_hdr_sz)))
+	    drop_packet = 1;
+
+	  if (gso_enabled && !drop_packet)
 	    fill_gso_buffer_flags (b0, hdr, l4_proto, l4_hdr_sz);
 
 	  vnet_buffer (b0)->sw_if_index[VLIB_RX] = vif->sw_if_index;
@@ -334,6 +402,24 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  n_left--;
 		}
 	      len += b0->total_length_not_including_first_buffer;
+	    }
+
+	  /*
+	   * The peer reported header offsets that do not fit in the payload.
+	   * Every descriptor of the chain has been consumed and the whole chain
+	   * is linked from b0, so one free releases it.
+	   */
+	  if (PREDICT_FALSE (drop_packet))
+	    {
+	      vlib_error_count (vm, node->node_index, VIRTIO_INPUT_ERROR_CSUM_OFFSET, 1);
+	      vlib_increment_simple_counter (vnm->interface_main.sw_if_counters +
+					       VNET_INTERFACE_COUNTER_DROP,
+					     thread_index, vif->sw_if_index, 1);
+	      vlib_buffer_free_one (vm, bi0);
+	      vring->desc_in_use--;
+	      n_left--;
+	      increment_last (last, packed, vring);
+	      continue;
 	    }
 
 	  /* copy feature arc data from template */
