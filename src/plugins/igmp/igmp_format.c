@@ -92,40 +92,66 @@ format_igmp_report_v3 (u8 * s, va_list * args)
   igmp_membership_group_v3_t *group;
 
   u32 len = sizeof (igmp_membership_report_v3_t);
+  u32 n_groups;
   u32 indent;
+  u32 i, j;
+  u8 truncated = 0;
 
-  if (max_header_bytes < sizeof (igmp[0]))
+  if (max_header_bytes < len)
     return format (s, "IGMP report truncated");
 
   indent = format_get_indent (s);
   indent += 2;
 
-  s =
-    format (s, "%Un_groups %u", format_white_space, indent,
-	    clib_net_to_host_u16 (igmp->n_groups));
+  n_groups = clib_net_to_host_u16 (igmp->n_groups);
+
+  s = format (s, "%Un_groups %u", format_white_space, indent, n_groups);
   indent += 2;
-  int i, j = 0;
-  for (i = 0; i < clib_net_to_host_u16 (igmp->n_groups); i++)
+
+  for (i = 0; i < n_groups; i++)
     {
+      u32 n_src_addresses;
+      u32 group_len;
+
+      /*
+       * the group count comes from the packet, and each record's own source
+       * count gives the offset of the next one, so only walk a record that
+       * the bytes handed to this formatter actually hold
+       */
+      if (max_header_bytes - len < sizeof (igmp_membership_group_v3_t))
+	{
+	  truncated = 1;
+	  break;
+	}
+
       group = group_ptr (igmp, len);
-      s =
-	format (s, "\n%U%U: %U, sources %u", format_white_space, indent,
-		format_igmp_membership_group_type, group->type,
-		format_ip4_address, &group->group_address,
-		clib_net_to_host_u16 (group->n_src_addresses));
+      n_src_addresses = clib_net_to_host_u16 (group->n_src_addresses);
+      group_len = sizeof (igmp_membership_group_v3_t) + sizeof (ip4_address_t) * n_src_addresses;
+
+      if (max_header_bytes - len < group_len)
+	{
+	  truncated = 1;
+	  break;
+	}
+
+      s = format (s, "\n%U%U: %U, sources %u", format_white_space, indent,
+		  format_igmp_membership_group_type, group->type, format_ip4_address,
+		  &group->group_address, n_src_addresses);
       indent += 2;
-      for (j = 0; j < clib_net_to_host_u16 (group->n_src_addresses); j++)
+      for (j = 0; j < n_src_addresses; j++)
 	{
 	  s =
 	    format (s, "\n%U%U", format_white_space, indent,
 		    format_ip4_address, &group->src_addresses[j]);
 	}
       indent -= 2;
-      len +=
-	sizeof (igmp_membership_group_v3_t) +
-	(sizeof (ip4_address_t) *
-	 clib_net_to_host_u16 (group->n_src_addresses));
+      len += group_len;
     }
+
+  if (truncated)
+    s = format (s, "\n%Uigmp report truncated after %u of %u groups", format_white_space, indent, i,
+		n_groups);
+
   return s;
 }
 
