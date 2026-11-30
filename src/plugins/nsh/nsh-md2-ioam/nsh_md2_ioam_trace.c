@@ -342,13 +342,21 @@ nsh_md2_ioam_trace_data_list_trace_handler (u8 * s, nsh_tlv_header_t * opt)
 }
 
 int
-nsh_md2_ioam_trace_swap_handler (vlib_buffer_t * b,
-				 nsh_tlv_header_t * old_opt,
-				 nsh_tlv_header_t * new_opt)
+nsh_md2_ioam_trace_swap_handler (vlib_buffer_t *b, nsh_tlv_header_t *old_opt,
+				 nsh_tlv_header_t *new_opt, uword new_opt_room)
 {
+  uword copy_size = (uword) old_opt->length + sizeof (nsh_tlv_header_t);
 
-  clib_memcpy_fast (new_opt, old_opt,
-		    new_opt->length + sizeof (nsh_tlv_header_t));
+  /* The caller sized the rewrite vector and passes what it has left, so an
+   * option that does not fit has to be refused rather than copied past the
+   * end of the vector. */
+  if (PREDICT_FALSE (copy_size > new_opt_room))
+    {
+      nsh_md2_ioam_trace_stats_increment_counter (NSH_MD2_IOAM_TRACE_FAILED, 1);
+      return (-1);
+    }
+
+  clib_memcpy_fast (new_opt, old_opt, copy_size);
   return nsh_md2_ioam_trace_data_list_handler (b, new_opt);
 }
 
