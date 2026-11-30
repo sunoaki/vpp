@@ -36,6 +36,19 @@ ioam_option_fits (const void *opt, u8 opt_data_len, const u8 *buffer_end, u32 of
   return offset <= opt_data_len && length <= opt_data_len - offset;
 }
 
+/*
+ * Non-zero when the option declares room for a fixed-size packed option
+ * structure and the data it declares ends inside the buffer. A handler that
+ * casts an option to such a structure asks this before reading or storing it,
+ * because the scan neither bounds the declared data length nor passes it down.
+ */
+static_always_inline int
+ioam_option_holds_struct (const void *opt, u8 opt_data_len, const u8 *buffer_end, u32 struct_size)
+{
+  return ioam_option_fits (opt, opt_data_len, buffer_end, 0,
+			   struct_size - sizeof (ip6_hop_by_hop_option_t));
+}
+
 /* Number of u32 words the trace write path stores for a trace type. */
 static_always_inline u32
 ioam_trace_elt_words (u8 trace_type)

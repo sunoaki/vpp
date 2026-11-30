@@ -12,14 +12,16 @@
 #include <vppinfra/error.h>
 #include <vppinfra/elog.h>
 
+#include <ioam/ioam_option.h>
 #include <ioam/encap/ip6_ioam_pot.h>
 #include <ioam/lib-pot/pot_util.h>
 
-#define foreach_ip6_hop_by_hop_ioam_pot_stats				\
-  _(PROCESSED, "Pkts with ip6 hop-by-hop pot options")			\
-  _(PROFILE_MISS, "Pkts with ip6 hop-by-hop pot options but no profile set") \
-  _(PASSED, "Pkts with POT in Policy")					\
-  _(FAILED, "Pkts with POT out of Policy")
+#define foreach_ip6_hop_by_hop_ioam_pot_stats                                                      \
+  _ (PROCESSED, "Pkts with ip6 hop-by-hop pot options")                                            \
+  _ (PROFILE_MISS, "Pkts with ip6 hop-by-hop pot options but no profile set")                      \
+  _ (PASSED, "Pkts with POT in Policy")                                                            \
+  _ (FAILED, "Pkts with POT out of Policy")                                                        \
+  _ (TRUNCATED, "Pkts with a POT option shorter than the POT header")
 
 static char * ip6_hop_by_hop_ioam_pot_stats_strings[] = {
 #define _(sym,string) string,
@@ -92,8 +94,21 @@ ip6_hbh_ioam_proof_of_transit_handler (vlib_buffer_t *b,
   u8 pot_profile_index;
   pot_profile *pot_profile = 0, *new_profile = 0;
   u8 pot_encap = 0;
+  u8 *buffer_end = vlib_buffer_get_current (b) + b->current_length;
 
   pot0 = (ioam_pot_option_t *) opt0;
+
+  /*
+   * The option is cast straight to the fixed-size POT header, so the data
+   * length the packet declares has to cover that whole header before any of
+   * it is read or written.
+   */
+  if (PREDICT_FALSE (!ioam_option_holds_struct (opt0, opt0->length, buffer_end, sizeof (*pot0))))
+    {
+      ip6_ioam_stats_increment_counter (IP6_IOAM_POT_TRUNCATED, 1);
+      return (-1);
+    }
+
   pot_encap = (pot0->random == 0);
   pot_profile_index = pot_profile_get_active_id();
   pot_profile = pot_profile_get_active();

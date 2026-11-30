@@ -18,6 +18,12 @@
 
 ioam_e2e_main_t ioam_e2e_main;
 
+static char *ioam_e2e_stats_strings[] = {
+#define _(sym, string) string,
+  foreach_ioam_e2e_stats
+#undef _
+};
+
 static u8 * ioam_e2e_trace_handler (u8 * s,
                                     ip6_hop_by_hop_option_t *opt)
 {
@@ -129,6 +135,11 @@ ioam_show_e2e_cmd_fn (vlib_main_t * vm,
   vec_reset_length(s);
 
   s = format(0, "IOAM E2E information: \n");
+  for (i = 0; i < IOAM_E2E_N_STATS; i++)
+    {
+      s = format (s, " %s - %lu\n", ioam_e2e_stats_strings[i], ioam_e2e_main.counters[i]);
+    }
+
   for (i = 0; i < vec_len(ioam_e2e_main.e2e_data); i++)
     {
       if (pool_is_free_index(ioam_e2e_main.e2e_data, i))
