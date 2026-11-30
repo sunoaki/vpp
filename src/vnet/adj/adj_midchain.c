@@ -10,6 +10,7 @@
 #include <vnet/adj/adj_midchain.h>
 #include <vnet/dpo/drop_dpo.h>
 #include <vnet/dpo/load_balance.h>
+#include <vnet/dpo/load_balance_map.h>
 #include <vnet/fib/fib_walk.h>
 #include <vnet/fib/fib_entry.h>
 #include <vnet/ip/ip4_inlines.h>
@@ -337,7 +338,7 @@ adj_nbr_midchain_stack_on_fib_entry (adj_index_t ai,
                     ASSERT(0);
                 }
 
-                choice = load_balance_get_bucket_i (lb, hash & lb->lb_n_buckets_minus_1);
+                choice = load_balance_get_fwd_bucket (lb, hash & lb->lb_n_buckets_minus_1);
                 dpo_copy (&tmp, choice);
             }
             else if (lb->lb_n_buckets > 1)
