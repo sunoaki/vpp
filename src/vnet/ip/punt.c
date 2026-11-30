@@ -253,7 +253,26 @@ punt_socket_unregister_l4 (ip_address_family_t af,
 {
   u32 pci;
 
-  udp_unregister_dst_port (vlib_get_main (), port, af == AF_IP4);
+  switch (protocol)
+    {
+    case IP_PROTOCOL_UDP:
+      udp_unregister_dst_port (vlib_get_main (), port, af == AF_IP4);
+      break;
+    case IP_PROTOCOL_ICMP6:
+      if (af != AF_IP6)
+	return clib_error_return (0, "only UDP or ICMP6 protocol (%d, %d) is supported, got %d",
+				  IP_PROTOCOL_UDP, IP_PROTOCOL_ICMP6, protocol);
+
+      if (port > CLIB_U8_MAX)
+	return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+				       "ICMP6 type %u out of range", port);
+
+      icmp6_unregister_type (port);
+      break;
+    default:
+      return clib_error_return (0, "only UDP or ICMP6 protocol (%d) is supported, got %d",
+				IP_PROTOCOL_UDP, protocol);
+    }
 
   pci = punt_client_l4_db_remove (af, port);
 
