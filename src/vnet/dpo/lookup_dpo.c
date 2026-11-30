@@ -1036,12 +1036,6 @@ lookup_dpo_mpls_inline (vlib_main_t * vm,
 
             /* do lookup */
             lbi0 = mpls_fib_table_forwarding_lookup (fib_index0, hdr0);
-            lb0  = load_balance_get(lbi0);
-            dpo0 = load_balance_get_bucket_i(lb0, 0);
-
-            next0 = dpo0->dpoi_next_node;
-            vnet_buffer(b0)->ip.adj_index[VLIB_TX] = dpo0->dpoi_index;
-
 
             if (MPLS_IS_REPLICATE & lbi0)
             {
