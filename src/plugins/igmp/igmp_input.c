@@ -44,6 +44,49 @@ char *igmp_error_strings[] = {
 #undef _
 };
 
+/**
+ * Length of a v3 report, as claimed by its own group and source counts.
+ *
+ * The group count only bounds the walk, it does not say that the records are
+ * there; each record's own counts give the offset of the next one. The walk
+ * stops at the first record that n_bytes does not fully cover, and reports
+ * through complete that the packet claimed more than it carried. The
+ * returned length is then the part of the report actually present.
+ */
+static u32
+igmp_input_report_v3_length (const igmp_membership_report_v3_t *r, u32 n_bytes, int *complete)
+{
+  const igmp_membership_group_v3_t *g;
+  u32 len, glen, ii, n_groups;
+
+  *complete = 0;
+  len = sizeof (*r);
+
+  if (n_bytes < len)
+    return (len);
+
+  n_groups = clib_net_to_host_u16 (r->n_groups);
+  g = r->groups;
+
+  for (ii = 0; ii < n_groups; ii++)
+    {
+      if (n_bytes - len < sizeof (*g))
+	return (len);
+
+      glen = igmp_membership_group_v3_length (g);
+
+      if (n_bytes - len < glen)
+	return (len);
+
+      len += glen;
+      g = group_cptr (g, glen);
+    }
+
+  *complete = 1;
+
+  return (len);
+}
+
 typedef struct
 {
   u32 next_index;
@@ -125,9 +168,10 @@ igmp_input (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  vlib_buffer_t *b;
 	  ip4_header_t *ip;
 	  ip_csum_t sum;
-	  u32 bi, next;
+	  u32 bi, next, igmp_len;
 
 	  next = IGMP_INPUT_NEXT_DROP;
+	  error = IGMP_ERROR_NONE;
 	  bi = from[0];
 	  to_next[0] = bi;
 	  from++;
@@ -145,15 +189,27 @@ igmp_input (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      goto next_buffer;
 	    }
 
+	  /*
+	   * the IGMP header is the first thing read from the payload. ip4-input
+	   * has already rejected any frame shorter than ip->length, so this
+	   * check on ip->length is what keeps the header read in bounds
+	   */
+	  if (clib_net_to_host_u16 (ip->length) < ip4_header_bytes (ip) + sizeof (igmp_header_t))
+	    {
+	      error = IGMP_ERROR_BAD_LENGTH;
+	      next = IGMP_INPUT_NEXT_DROP;
+	      goto next_buffer;
+	    }
+
+	  igmp_len = clib_net_to_host_u16 (ip->length) - ip4_header_bytes (ip);
+
 	  vlib_buffer_advance (b, ip4_header_bytes (ip));
 
 	  igmp = vlib_buffer_get_current (b);
 
 	  checksum = igmp->checksum;
 	  igmp->checksum = 0;
-	  sum = ip_incremental_checksum (0, igmp,
-					 clib_net_to_host_u16 (ip->length) -
-					 ip4_header_bytes (ip));
+	  sum = ip_incremental_checksum (0, igmp, igmp_len);
 	  igmp->checksum = checksum;
 	  csum = ~ip_csum_fold (sum);
 	  if (checksum != csum)
@@ -173,9 +229,21 @@ igmp_input (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  switch (igmp->type)
 	    {
 	    case IGMP_TYPE_membership_query:
+	      if (igmp_len < sizeof (igmp_membership_query_v3_t))
+		{
+		  error = IGMP_ERROR_BAD_LENGTH;
+		  next = IGMP_INPUT_NEXT_DROP;
+		  break;
+		}
 	      next = IGMP_INPUT_NEXT_PARSE_QUERY;
 	      break;
 	    case IGMP_TYPE_membership_report_v3:
+	      if (igmp_len < sizeof (igmp_membership_report_v3_t))
+		{
+		  error = IGMP_ERROR_BAD_LENGTH;
+		  next = IGMP_INPUT_NEXT_DROP;
+		  break;
+		}
 	      next = IGMP_INPUT_NEXT_PARSE_REPORT;
 	      break;
 	    default:
@@ -261,6 +329,11 @@ igmp_parse_query (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  b = vlib_get_buffer (vm, bi);
 	  igmp = vlib_buffer_get_current (b);
 	  ASSERT (igmp->header.type == IGMP_TYPE_membership_query);
+
+	  /*
+	   * igmp-input rejected anything too short to hold the fixed header
+	   * that this count comes from, so reading it here is in bounds
+	   */
 	  len = igmp_membership_query_v3_length (igmp);
 
 	  if (node->flags & VLIB_NODE_FLAG_TRACE)
@@ -351,7 +424,8 @@ igmp_parse_report (vlib_main_t * vm, vlib_node_runtime_t * node,
 	{
 	  igmp_membership_report_v3_t *igmp;
 	  igmp_report_args_t *args;
-	  u32 bi, next, len;
+	  u32 bi, next, len, n_bytes;
+	  int complete;
 	  vlib_buffer_t *b;
 
 	  next = IGMP_PARSE_REPORT_NEXT_DROP;
@@ -368,7 +442,8 @@ igmp_parse_report (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  error = IGMP_ERROR_NONE;
 	  b->error = error_node->errors[error];
 	  igmp = vlib_buffer_get_current (b);
-	  len = igmp_membership_report_v3_length (igmp);
+	  n_bytes = vlib_buffer_length_in_chain (vm, b);
+	  len = igmp_input_report_v3_length (igmp, n_bytes, &complete);
 
 	  ASSERT (igmp->header.type == IGMP_TYPE_membership_report_v3);
 
@@ -387,7 +462,7 @@ igmp_parse_report (vlib_main_t * vm, vlib_node_runtime_t * node,
 	   * validate that the length on the packet on the wire
 	   * corresponds to the length on the calculated v3 query
 	   */
-	  if (vlib_buffer_length_in_chain (vm, b) >= len)
+	  if (complete)
 	    {
 	      /*
 	       * copy the contents of the query, and the interface, over
