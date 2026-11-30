@@ -410,9 +410,28 @@ vl_api_get_node_graph_reply_t_handler (vl_api_get_node_graph_reply_t *mp)
       vec_free (vam->graph_nodes);
     }
 
-  vam->graph_node_index_by_name = hash_create_string (0, sizeof (uword));
   vam->graph_nodes = vlib_node_unserialize (pvt_copy);
   vec_free (pvt_copy);
+
+  /*
+   * A reply with no thread entries decodes to a null vector, and the node
+   * table below is built from thread 0. Without at least one node there
+   * the reply carries nothing to index, so report it instead of reading
+   * graph_nodes[0].
+   */
+  if (vam->graph_nodes == 0 || vec_len (vam->graph_nodes) == 0 ||
+      vec_len (vam->graph_nodes[0]) == 0)
+    {
+      vec_free (vam->graph_nodes);
+      errmsg ("get_node_graph reply contains no nodes");
+      if (vam->async_mode)
+	vam->async_errors++;
+      else
+	vam->retval = -1;
+      return;
+    }
+
+  vam->graph_node_index_by_name = hash_create_string (0, sizeof (uword));
 
   for (i = 0; i < vec_len (vam->graph_nodes[0]); i++)
     {
