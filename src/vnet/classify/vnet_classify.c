@@ -415,6 +415,8 @@ vnet_classify_next_table_index_is_valid (vnet_classify_main_t *cm, u32 table_ind
   return 1;
 }
 
+static void vnet_classify_release_table_entries (vnet_classify_table_t *t);
+
 void
 vnet_classify_delete_table_index (vnet_classify_main_t * cm,
 				  u32 table_index, int del_chain)
@@ -430,6 +432,7 @@ vnet_classify_delete_table_index (vnet_classify_main_t * cm,
     /* Recursively delete the entire chain */
     vnet_classify_delete_table_index (cm, t->next_table_index, del_chain);
 
+  vnet_classify_release_table_entries (t);
   vec_free (t->buckets);
   clib_mem_destroy_heap (t->mheap);
   pool_put (cm->tables, t);
@@ -691,6 +694,38 @@ vnet_classify_entry_release_resource (vnet_classify_entry_t * e)
     }
 }
 
+/*
+ * Unlock the fib tables the busy entries of a table hold.  Called before the
+ * table's bucket vector and heap go away, where no lookup can be running: an
+ * entry whose action takes no lock is a no-op here, so every entry that
+ * claimed a lock, and only those, gives it back.
+ */
+static void
+vnet_classify_release_table_entries (vnet_classify_table_t *t)
+{
+  vnet_classify_entry_t *v, *save_v;
+  vnet_classify_bucket_t *b;
+  u32 i, j, k;
+
+  for (i = 0; i < t->nbuckets; i++)
+    {
+      b = &t->buckets[i];
+      if (b->offset == 0)
+	continue;
+
+      save_v = vnet_classify_get_entry (t, b->offset);
+      for (j = 0; j < (1 << b->log2_pages); j++)
+	{
+	  for (k = 0; k < t->entries_per_page; k++)
+	    {
+	      v = vnet_classify_entry_at_index (t, save_v, j * t->entries_per_page + k);
+	      if (vnet_classify_entry_is_busy (v))
+		vnet_classify_entry_release_resource (v);
+	    }
+	}
+    }
+}
+
 static int
 vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
 		       int is_add)
@@ -782,6 +817,12 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
 	  if (!memcmp
 	      (v->key, add_v->key, t->match_n_vectors * sizeof (u32x4)))
 	    {
+	      /*
+	       * The entry keeps its place but takes the new action and
+	       * metadata, so hand back what the old ones held before the
+	       * copy overwrites them.
+	       */
+	      vnet_classify_entry_release_resource (v);
 	      clib_memcpy_fast (v, add_v, sizeof (vnet_classify_entry_t) +
 				t->match_n_vectors * sizeof (u32x4));
 	      v->flags &= ~(VNET_CLASSIFY_ENTRY_FREE);
