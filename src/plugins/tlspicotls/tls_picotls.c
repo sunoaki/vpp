@@ -66,6 +66,50 @@ picotls_ctx_free (tls_ctx_t * ctx)
 		  ptls_ctx->ptls_ctx_idx);
 }
 
+/* An accepted connection keeps the ptls_context_t * it was created with and
+ * ptls_free () dereferences it, while the listener can be stopped with
+ * connections still running. Reference count the listener context on picotls'
+ * own update_open_count hook: the listener holds one reference, ptls_new ()
+ * adds one per connection and ptls_free () drops it, so the last drop releases
+ * the certificate list and the context. */
+typedef struct
+{
+  ptls_context_t ctx;
+  ptls_update_open_count_t open_count;
+  ssize_t refcnt;
+} picotls_listen_ptls_ctx_t;
+
+static void
+picotls_listen_ptls_ctx_destroy (picotls_listen_ptls_ctx_t *shared)
+{
+  u32 i;
+
+  for (i = 0; i < shared->ctx.certificates.count; i++)
+    free (shared->ctx.certificates.list[i].base);
+  free (shared->ctx.certificates.list);
+  free (shared);
+}
+
+static void
+picotls_listen_ptls_ctx_open_count (ptls_update_open_count_t *self, ssize_t delta)
+{
+  picotls_listen_ptls_ctx_t *shared =
+    (picotls_listen_ptls_ctx_t *) ((u8 *) self -
+				   STRUCT_OFFSET_OF (picotls_listen_ptls_ctx_t, open_count));
+
+  if (clib_atomic_add_fetch (&shared->refcnt, delta) == 0)
+    picotls_listen_ptls_ctx_destroy (shared);
+}
+
+static void
+picotls_listen_ptls_ctx_release (ptls_context_t *ctx)
+{
+  picotls_listen_ptls_ctx_t *shared =
+    (picotls_listen_ptls_ctx_t *) ((u8 *) ctx - STRUCT_OFFSET_OF (picotls_listen_ptls_ctx_t, ctx));
+
+  picotls_listen_ptls_ctx_open_count (&shared->open_count, -1);
+}
+
 static u32
 picotls_listen_ctx_alloc (void)
 {
@@ -82,6 +126,12 @@ picotls_listen_ctx_alloc (void)
 static void
 picotls_listen_ctx_free (picotls_listen_ctx_t * lctx)
 {
+  if (lctx->ptls_ctx)
+    {
+      picotls_listen_ptls_ctx_release (lctx->ptls_ctx);
+      lctx->ptls_ctx = NULL;
+    }
+
   pool_put_index (picotls_main.lctx_pool, lctx->ptls_lctx_index);
 }
 
@@ -130,7 +180,7 @@ static int
 picotls_start_listen (tls_ctx_t * lctx)
 {
   picotls_listen_ctx_t *ptls_lctx;
-  ptls_context_t *ptls_ctx;
+  picotls_listen_ptls_ctx_t *shared;
   u32 ptls_lctx_idx;
   app_cert_key_pair_t *ckpair;
 
@@ -142,25 +192,31 @@ picotls_start_listen (tls_ctx_t * lctx)
       return -1;
     }
 
+  shared = malloc (sizeof (picotls_listen_ptls_ctx_t));
+  if (shared == NULL)
+    return -1;
+
+  memset (shared, 0, sizeof (picotls_listen_ptls_ctx_t));
+  /* Reference held on behalf of the listener itself */
+  shared->refcnt = 1;
+  shared->open_count.cb = picotls_listen_ptls_ctx_open_count;
+
   ptls_lctx_idx = picotls_listen_ctx_alloc ();
   ptls_lctx = picotls_lctx_get (ptls_lctx_idx);
-  ptls_ctx = malloc (sizeof (ptls_context_t));
-  ptls_lctx->ptls_ctx = ptls_ctx;
-
-  memset (ptls_ctx, 0, sizeof (ptls_context_t));
-  ptls_ctx->update_open_count = NULL;
+  ptls_lctx->ptls_ctx = &shared->ctx;
 
   /*
    * Process certificate & private key.
    */
-  load_bio_certificate_chain (ptls_ctx, (char *) ckpair->cert);
-  load_bio_private_key (ptls_ctx, (char *) ckpair->key);
+  load_bio_certificate_chain (&shared->ctx, (char *) ckpair->cert);
+  load_bio_private_key (&shared->ctx, (char *) ckpair->key);
 
   /* setup protocol related functions */
-  ptls_ctx->key_exchanges = default_key_exchange;
-  ptls_ctx->random_bytes = ptls_openssl_random_bytes;
-  ptls_ctx->cipher_suites = ptls_vpp_crypto_cipher_suites;
-  ptls_ctx->get_time = &ptls_get_time;
+  shared->ctx.key_exchanges = default_key_exchange;
+  shared->ctx.random_bytes = ptls_openssl_random_bytes;
+  shared->ctx.cipher_suites = ptls_vpp_crypto_cipher_suites;
+  shared->ctx.get_time = &ptls_get_time;
+  shared->ctx.update_open_count = &shared->open_count;
 
   lctx->tls_ssl_ctx = ptls_lctx_idx;
 
