@@ -189,6 +189,8 @@ segment_manager_add_segment_inline (segment_manager_t *sm, uword segment_size,
     {
       clib_warning ("svm_master_init ('%v', %u) failed", seg_name,
 		    segment_size);
+      vec_free (fs->ssvm.name);
+      clib_memset (&fs->ssvm, 0, sizeof (fs->ssvm));
       pool_put (sm->segments, fs);
       goto done;
     }
