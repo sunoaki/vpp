@@ -972,6 +972,31 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
       crypto_key_data = ck->data;
       crypto_key_len = ck->len;
     }
+
+  if (ipsec_sa_is_set_IS_TUNNEL (sa) && AF_IP6 == ip_addr_version (&tun->t_src))
+    ipsec_sa_set_IS_TUNNEL_V6 (sa);
+
+  /*
+   * Register the UDP port before the first failure point below. ipsec_sa_del()
+   * unregisters the port of every inbound UDP-encap SA it destroys, so an SA
+   * that fails before registering would decrement a registration it never
+   * made and trip the assert in ipsec_unregister_udp_port().
+   */
+  if (ipsec_sa_is_set_UDP_ENCAP (sa))
+    {
+      if (dst_port == IPSEC_UDP_PORT_NONE)
+	dst_port = UDP_DST_PORT_ipsec;
+      if (src_port == IPSEC_UDP_PORT_NONE)
+	src_port = UDP_DST_PORT_ipsec;
+
+      sa->udp_dst_port = dst_port;
+      sa->udp_src_port = src_port;
+      ort->udp_hdr.src_port = clib_host_to_net_u16 (src_port);
+      ort->udp_hdr.dst_port = clib_host_to_net_u16 (dst_port);
+      if (ipsec_sa_is_set_IS_INBOUND (sa))
+	ipsec_register_udp_port (dst_port, !ipsec_sa_is_set_IS_TUNNEL_V6 (sa));
+    }
+
   if (key_alg != VNET_CRYPTO_ALG_NONE)
     {
       vnet_crypto_ctx_t *ctx = vnet_crypto_ctx_create (key_alg);
@@ -1001,10 +1026,6 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
 
   ipsec_sa_set_async_mode (sa, im->async_mode || ipsec_sa_is_set_IS_ASYNC (sa));
 
-  if (ipsec_sa_is_set_IS_TUNNEL (sa) &&
-      AF_IP6 == ip_addr_version (&tun->t_src))
-    ipsec_sa_set_IS_TUNNEL_V6 (sa);
-
   if (ipsec_sa_is_set_IS_TUNNEL (sa) && !ipsec_sa_is_set_IS_INBOUND (sa))
     {
 
@@ -1023,21 +1044,6 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
 	{
 	  tunnel_build_v4_hdr (&sa->tunnel, ipsec_sa_outer_ip_protocol (sa), &ort->ip4_hdr);
 	}
-    }
-
-  if (ipsec_sa_is_set_UDP_ENCAP (sa))
-    {
-      if (dst_port == IPSEC_UDP_PORT_NONE)
-	dst_port = UDP_DST_PORT_ipsec;
-      if (src_port == IPSEC_UDP_PORT_NONE)
-	src_port = UDP_DST_PORT_ipsec;
-
-      sa->udp_dst_port = dst_port;
-      sa->udp_src_port = src_port;
-      ort->udp_hdr.src_port = clib_host_to_net_u16 (src_port);
-      ort->udp_hdr.dst_port = clib_host_to_net_u16 (dst_port);
-      if (ipsec_sa_is_set_IS_INBOUND (sa))
-	ipsec_register_udp_port (dst_port, !ipsec_sa_is_set_IS_TUNNEL_V6 (sa));
     }
 
   for (u32 i = 0; i < anti_replay_window_size / uword_bits; i++)
