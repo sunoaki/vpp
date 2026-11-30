@@ -94,18 +94,31 @@ qos_egress_map_update (qos_egress_map_id_t mid,
 	       values, sizeof (qem->qem_output[input_source]));
 }
 
-void
+int
 qos_egress_map_delete (qos_egress_map_id_t mid)
 {
   qos_egress_map_t *qem;
+  index_t qemi;
 
-  qem = qos_egress_map_find_i (mid);
+  qemi = qos_egress_map_find (mid);
+  qem = NULL;
+
+  if (INDEX_INVALID != qemi)
+    {
+      if (qos_mark_egress_map_in_use (qemi))
+	return (VNET_API_ERROR_INSTANCE_IN_USE);
+
+      qem = pool_elt_at_index (qem_pool, qemi);
+    }
+
   hash_unset (qem_db, mid);
 
   if (NULL != qem)
     {
       pool_put (qem_pool, qem);
     }
+
+  return (0);
 }
 
 void
@@ -153,7 +166,14 @@ qos_egress_map_update_cli (vlib_main_t * vm,
     }
 
   if (!add)
-    qos_egress_map_delete (map_id);
+    {
+      int rv;
+
+      rv = qos_egress_map_delete (map_id);
+      if (0 != rv)
+	return clib_error_return (0, "failed to delete map %d: %U", map_id, format_vnet_api_errno,
+				  rv);
+    }
 
   return (NULL);
 }
