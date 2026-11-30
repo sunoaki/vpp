@@ -238,8 +238,13 @@ vl_api_get_node_graph_t_handler (vl_api_get_node_graph_t *mp)
   vec_validate (vector, 16384);
   vec_reset_length (vector);
 
-  vlib_node_get_nodes (vm, 0 /* main threads */, 0 /* include stats */,
-		       1 /* barrier sync */, &node_dups, &stat_vms);
+  /*
+   * max_threads is a count, not an index: 0 would ask for no threads at all
+   * and produce an empty node graph. Pass ~0 to include every thread, as
+   * the stats collector does.
+   */
+  vlib_node_get_nodes (vm, (u32) ~0 /* all threads */, 0 /* include stats */, 1 /* barrier sync */,
+		       &node_dups, &stat_vms);
   vector = vlib_node_serialize (vm, node_dups, vector, 1 /* include nexts */,
 				1 /* include stats */);
 
