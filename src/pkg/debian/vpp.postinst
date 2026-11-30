@@ -4,7 +4,9 @@
 # Allow for a nerd knob to skip this, e.g. during the container installs
 if [ -z "${VPP_INSTALL_SKIP_SYSCTL}" ]
 then
-	sysctl --system
+	# A failed sysctl must not abort the script, otherwise the commands that
+	# #DEBHELPER# adds below would never enable and start the unit.
+	sysctl --system || true
 fi
 
 #DEBHELPER#
