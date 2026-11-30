@@ -57,9 +57,8 @@ mbedtls_free_fn (void *ptr)
 #endif
 
 static u32
-mbedtls_ctx_alloc (void)
+mbedtls_ctx_alloc_w_thread (clib_thread_index_t thread_index)
 {
-  u8 thread_index = vlib_get_thread_index ();
   mbedtls_main_t *tm = &mbedtls_main;
   mbedtls_ctx_t **ctx;
 
@@ -75,6 +74,12 @@ mbedtls_ctx_alloc (void)
   return ((*ctx)->mbedtls_ctx_index);
 }
 
+static u32
+mbedtls_ctx_alloc (void)
+{
+  return mbedtls_ctx_alloc_w_thread (vlib_get_thread_index ());
+}
+
 static void
 mbedtls_ctx_free (tls_ctx_t * ctx)
 {
@@ -83,11 +88,8 @@ mbedtls_ctx_free (tls_ctx_t * ctx)
   if (mc->ssl.state == MBEDTLS_SSL_HANDSHAKE_OVER &&
       !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
     mbedtls_ssl_close_notify (&mc->ssl);
-  if (mc->ssl.conf->endpoint == MBEDTLS_SSL_IS_SERVER)
-    {
-      mbedtls_x509_crt_free (&mc->srvcert);
-      mbedtls_pk_free (&mc->pkey);
-    }
+  mbedtls_x509_crt_free (&mc->srvcert);
+  mbedtls_pk_free (&mc->pkey);
   mbedtls_ssl_free (&mc->ssl);
   mbedtls_ssl_config_free (&mc->conf);
 
@@ -567,6 +569,7 @@ mbedtls_reinit_ca_chain (void)
 
 const static tls_engine_vft_t mbedtls_engine = {
   .ctx_alloc = mbedtls_ctx_alloc,
+  .ctx_alloc_w_thread = mbedtls_ctx_alloc_w_thread,
   .ctx_free = mbedtls_ctx_free,
   .ctx_get = mbedtls_ctx_get,
   .ctx_get_w_thread = mbedtls_ctx_get_w_thread,
