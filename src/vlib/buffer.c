@@ -354,18 +354,26 @@ vlib_packet_template_get_packet (vlib_main_t * vm,
   return b->data;
 }
 
-/* Append given data to end of buffer, possibly allocating new buffers. */
+/* Append given data to end of buffer, possibly allocating new buffers.
+   When the caller passes ~0 as the buffer index, the freshly allocated head is
+   published to *buffer_index as soon as its allocation succeeds, so a failure
+   return leaves the caller with a handle to free. An existing chain passed in
+   by the caller is never freed here. */
 int
 vlib_buffer_add_data (vlib_main_t * vm, u32 * buffer_index, void *data,
 		      u32 n_data_bytes)
 {
-  u32 n_buffer_bytes, n_left, n_left_this_buffer, bi;
+  u32 n_buffer_bytes, n_left, bi;
   vlib_buffer_t *b;
   void *d;
 
   bi = *buffer_index;
-  if (bi == ~0 && 1 != vlib_buffer_alloc (vm, &bi, 1))
-    goto out_of_buffers;
+  if (bi == ~0)
+    {
+      if (1 != vlib_buffer_alloc (vm, &bi, 1))
+	goto out_of_buffers;
+      *buffer_index = bi;
+    }
 
   d = data;
   n_left = n_data_bytes;
@@ -380,12 +388,25 @@ vlib_buffer_add_data (vlib_main_t * vm, u32 * buffer_index, void *data,
 
   while (1)
     {
+      i64 n_left_this_buffer;
       u32 n;
 
-      ASSERT (n_buffer_bytes >= b->current_length);
-      n_left_this_buffer =
-	n_buffer_bytes - (b->current_data + b->current_length);
-      n = clib_min (n_left_this_buffer, n_left);
+      /* current_data is signed and may point into pre_data, so the room left
+	 in this buffer is only correct when computed in a signed type wide
+	 enough for any configured data size. Zero means exactly full, which
+	 simply gets a new chain link; negative means the buffer already
+	 overruns its data area. */
+      n_left_this_buffer = (i64) n_buffer_bytes - b->current_data - b->current_length;
+      if (PREDICT_FALSE (n_left_this_buffer < 0))
+	{
+	  clib_warning ("buffer 0x%x overruns its data area: current data %d, "
+			"length %d, data size %u",
+			vlib_get_buffer_index (vm, b), b->current_data, b->current_length,
+			n_buffer_bytes);
+	  return 1;
+	}
+
+      n = (u32) clib_min ((i64) n_left, n_left_this_buffer);
       clib_memcpy_fast (vlib_buffer_get_current (b) + b->current_length, d,
 			n);
       b->current_length += n;
@@ -402,7 +423,6 @@ vlib_buffer_add_data (vlib_main_t * vm, u32 * buffer_index, void *data,
       b = vlib_get_buffer (vm, b->next_buffer);
     }
 
-  *buffer_index = bi;
   return 0;
 
 out_of_buffers:
