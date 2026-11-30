@@ -41,6 +41,13 @@ socket_main_t socket_main;
 
 #define SOCK_API_REG_HANDLE_BIT (1<<31)
 
+/*
+ * Largest message body a socket API client may announce in a msgbuf_t. The
+ * socket client reader applies the same bound to the messages it receives, so
+ * anything above it is not part of the protocol.
+ */
+#define SOCK_API_MAX_MESSAGE_LEN (64 << 20)
+
 static u32
 sock_api_registration_handle (vl_api_registration_t * regp)
 {
@@ -264,8 +271,11 @@ vl_socket_read_ready (clib_file_t * uf)
   i8 *msg_buffer = 0;
   /* data_for_process is a vector containing one full message, incl msgbuf_t */
   u8 *data_for_process;
-  /* msgbuf_len is the size of one message, including sizeof (msgbuf_t) */
-  u32 msgbuf_len;
+  /* msgbuf_len is the size of one message, including sizeof (msgbuf_t).
+   * data_len comes from the client and is added in 64 bits so that the header
+   * size cannot wrap the result around to a short length. */
+  u64 msgbuf_len;
+  u32 msg_data_len;
   u32 save_input_buffer_length = vec_len (socket_main.input_buffer);
   vl_socket_args_for_process_t *a;
   u32 reg_index = uf->private_data;
@@ -325,8 +335,21 @@ vl_socket_read_ready (clib_file_t * uf)
 	goto save_and_split;
 
       /* Now we know how big the full message will be. */
-      msgbuf_len =
-	ntohl (((msgbuf_t *) msg_buffer)->data_len) + sizeof (msgbuf_t);
+      msg_data_len = ntohl (((msgbuf_t *) msg_buffer)->data_len);
+      msgbuf_len = (u64) msg_data_len + sizeof (msgbuf_t);
+
+      /*
+       * A length the peer is not allowed to announce. Drop the client rather
+       * than wait for a message that large to accumulate in unprocessed_input.
+       */
+      if (msg_data_len > SOCK_API_MAX_MESSAGE_LEN)
+	{
+	  clib_warning ("oversized API message (%u bytes) on fd %d", msg_data_len,
+			uf->file_descriptor);
+	  vec_set_len (socket_main.input_buffer, save_input_buffer_length);
+	  vl_socket_request_remove_reg_index (reg_index);
+	  return 0;
+	}
 
       /* But do we have a full message? */
       if (msgbuf_len > vec_len (msg_buffer))
@@ -382,6 +405,9 @@ vl_socket_write_ready (clib_file_t * uf)
 {
   clib_file_main_t *fm = &file_main;
   vl_api_registration_t *rp;
+  /* Flush output vector, keeping whatever the kernel does not accept. */
+  uword bytes_sent = 0, remaining_bytes, bytes_to_send;
+  u8 *p;
   int n;
 
   u32 reg_index = uf->private_data;
@@ -392,10 +418,8 @@ vl_socket_write_ready (clib_file_t * uf)
 
   rp = pool_elt_at_index (socket_main.registration_pool, reg_index);
 
-  /* Flush output vector. */
-  size_t total_bytes = vec_len (rp->output_vector);
-  size_t bytes_to_send, remaining_bytes = total_bytes;
-  void *p = rp->output_vector;
+  remaining_bytes = vec_len (rp->output_vector);
+  p = rp->output_vector;
   while (remaining_bytes > 0)
     {
       bytes_to_send = remaining_bytes > 4096 ? 4096 : remaining_bytes;
@@ -412,11 +436,17 @@ vl_socket_write_ready (clib_file_t * uf)
 	  vl_socket_request_remove_reg_index (reg_index);
 	  return 0;
 	}
-      remaining_bytes -= bytes_to_send;
-      p += bytes_to_send;
+      /* Only what the kernel accepted leaves the vector. A short write means
+       * the socket buffer is full, so keep the rest for the next EPOLLOUT
+       * instead of dropping it. */
+      bytes_sent += n;
+      remaining_bytes -= n;
+      if (n < bytes_to_send)
+	break;
+      p += n;
     }
 
-  vec_delete (rp->output_vector, total_bytes - remaining_bytes, 0);
+  vec_delete (rp->output_vector, bytes_sent, 0);
   if (vec_len (rp->output_vector) <= 0
       && (uf->flags & UNIX_FILE_DATA_AVAILABLE_TO_WRITE))
     {
