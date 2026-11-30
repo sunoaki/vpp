@@ -808,8 +808,15 @@ ipsec_sa_update (u32 id, u16 src_port, u16 dst_port, const tunnel_t *tun,
 
 	  if (rv)
 	    {
+	      /*
+	       * Tear the SA down the same way as the ipsec_sa_add_and_lock()
+	       * fail path. ipsec_sa_del() is the only destructor and runs once
+	       * the last FIB node lock is gone, so the unresolve must come
+	       * first, while this SA still holds its lock.
+	       */
 	      hash_unset (im->sa_index_by_sa_id, sa->id);
-	      pool_put (im->sa_pool, sa);
+	      tunnel_unresolve (&sa->tunnel);
+	      fib_node_unlock (&sa->node);
 	      return rv;
 	    }
 	  ipsec_sa_stack (sa);
