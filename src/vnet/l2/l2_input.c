@@ -265,6 +265,33 @@ set_int_l2_mode (vlib_main_t * vm, vnet_main_t * vnet_main,	/*           */
   if (l2fib_main.mac_table_initialized == 0)
     l2fib_table_init ();
 
+  /*
+   * Validate the requested mode before any interface or bridge-domain state
+   * is changed, so that an error return leaves everything as it was.
+   */
+  if (mode == MODE_L2_BRIDGE)
+    {
+      /*
+       * Bridging an L3 tunnel interface is allowed, but the interface still
+       * needs a hardware interface to take part in a bridge domain.
+       */
+      if (!hi)
+	return MODE_ERROR_ETH; /* non-ethernet */
+
+      /*
+       * Reject a second BVI in the same bridge domain. An interface that is
+       * already this domain's BVI is not a conflict, because the undo path
+       * below releases it before it is registered again.
+       */
+      if (L2_BD_PORT_TYPE_BVI == port_type)
+	{
+	  bd_config = l2input_bd_config (bd_index);
+	  if (bd_is_valid (bd_config) && bd_config->bvi_sw_if_index != ~0 &&
+	      bd_config->bvi_sw_if_index != sw_if_index)
+	    return MODE_ERROR_BVI_DEF; /* bd already has a bvi interface */
+	}
+    }
+
   if (l2_input_is_bridge (config))
     {
       /* Interface is already in bridge mode. Undo the existing config. */
@@ -339,16 +366,6 @@ set_int_l2_mode (vlib_main_t * vm, vnet_main_t * vnet_main,	/*           */
 	{
 	  u8 member_flags;
 
-	  /*
-	   * Remove a check that the interface must be an Ethernet.
-	   * Specifically so we can bridge to L3 tunnel interfaces.
-	   * Here's the check:
-	   * if (hi->hw_class_index != ethernet_hw_interface_class.index)
-	   *
-	   */
-	  if (!hi)
-	    return MODE_ERROR_ETH;	/* non-ethernet */
-
 	  config->flags = L2_INPUT_FLAG_BRIDGE;
 	  config->bd_index = bd_index;
 	  l2_input_seq_num_inc (sw_if_index);
@@ -382,11 +399,6 @@ set_int_l2_mode (vlib_main_t * vm, vnet_main_t * vnet_main,	/*           */
 	    {
 	      vnet_sw_interface_t *si;
 
-	      /* ensure BD has no bvi interface (or replace that one with this??) */
-	      if (bd_config->bvi_sw_if_index != ~0)
-		{
-		  return MODE_ERROR_BVI_DEF;	/* bd already has a bvi interface */
-		}
 	      bd_config->bvi_sw_if_index = sw_if_index;
 	      config->flags |= L2_INPUT_FLAG_BVI;
 
