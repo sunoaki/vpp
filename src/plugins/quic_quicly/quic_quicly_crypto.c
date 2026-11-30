@@ -966,6 +966,17 @@ quic_quicly_crypto_encrypt_packet (struct st_quicly_crypto_engine_t *engine,
     datagram.base[payload_from + i - QUICLY_SEND_PN_SIZE] ^= hpout[i + 1];
 }
 
+static_always_inline void
+quic_quicly_crypto_restore_header_protection (quic_quicly_rx_packet_ctx_t *pctx,
+					      const uint8_t *hpmask, size_t pnlen)
+{
+  size_t i;
+
+  pctx->packet.octets.base[0] ^= hpmask[0] & 0x1f;
+  for (i = 0; i != pnlen; ++i)
+    pctx->packet.octets.base[pctx->packet.encrypted_off + i] ^= hpmask[i + 1];
+}
+
 void
 quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx,
 				   quic_quicly_rx_packet_ctx_t *pctx)
@@ -1010,7 +1021,16 @@ quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx,
   hp_ctx->op.dst = hpmask;
   hp_ctx->op.len = sizeof (hpmask);
   vnet_crypto_process_ops (vm, &(hp_ctx->op), 0, 1);
-  assert (hp_ctx->op.status == VNET_CRYPTO_OP_STATUS_COMPLETED);
+  if (hp_ctx->op.status != VNET_CRYPTO_OP_STATUS_COMPLETED)
+    {
+      /* AES-CTR cannot fail per packet, so this is an engine or handler
+       * configuration fault. Leave the packet untouched so that quicly applies
+       * its own header protection and AEAD; quicly accounts for the packet in
+       * its own statistics. */
+      QUIC_DBG (2, "header protection failure (status: %U)", format_vnet_crypto_op_status,
+		hp_ctx->op.status);
+      return;
+    }
   pctx->packet.octets.base[0] ^= hpmask[0] & 0x1f;
   pnlen = (pctx->packet.octets.base[0] & 0x3) + 1;
   for (i = 0; i != pnlen; ++i)
@@ -1031,12 +1051,7 @@ quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx,
 
   if (key_phase_bit != (qctx->key_phase_ingress & 1))
     {
-      pctx->packet.octets.base[0] ^= hpmask[0] & 0x1f;
-      for (i = 0; i != pnlen; ++i)
-	{
-	  pctx->packet.octets.base[pctx->packet.encrypted_off + i] ^=
-	    hpmask[i + 1];
-	}
+      quic_quicly_crypto_restore_header_protection (pctx, hpmask, pnlen);
       return;
     }
 
@@ -1056,12 +1071,21 @@ quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx,
   aead_crctx->op.auth_len = aead_crctx->super.algo->tag_size;
   aead_crctx->op.auth = aead_crctx->op.src + aead_crctx->op.len;
   vnet_crypto_process_ops (vm, &(aead_crctx->op), 0, 1);
-  ptlen = aead_crctx->op.len;
-  if (ptlen == SIZE_MAX)
+  if (PREDICT_FALSE (aead_crctx->op.status != VNET_CRYPTO_OP_STATUS_COMPLETED))
     {
-      QUIC_ERR ("aead decryption failure (pn: %d)", pn);
+      /* The engine has already transformed the payload in place while looking
+       * for the tag. Re-applying the operation reverts it, which relies on the
+       * AEAD cipher being CTR (the same assumption quicly makes when it retries
+       * a 1-RTT packet with a new key). quicly then applies its own header
+       * protection and AEAD to an unmodified packet, fails authentication and
+       * drops it without advancing receive state. */
+      QUIC_DBG (2, "aead decryption failure (pn: %lu, status: %U)", pn,
+		format_vnet_crypto_op_status, aead_crctx->op.status);
+      vnet_crypto_process_ops (vm, &(aead_crctx->op), 0, 1);
+      quic_quicly_crypto_restore_header_protection (pctx, hpmask, pnlen);
       return;
     }
+  ptlen = aead_crctx->op.len;
 
   pctx->packet.encrypted_off = aead_off;
   pctx->packet.octets.len = ptlen + aead_off;
