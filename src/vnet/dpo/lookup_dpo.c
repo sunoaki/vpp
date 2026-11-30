@@ -757,23 +757,6 @@ lookup_dpo_ip6_inline (vlib_main_t * vm,
 	    hash_c0 = vnet_buffer (b0)->ip.flow_hash = 0;
 	    hash_c1 = vnet_buffer (b1)->ip.flow_hash = 0;
 
-            if (!(b0->flags & VNET_BUFFER_F_LOOP_COUNTER_VALID)) {
-                vnet_buffer2(b0)->loop_counter = 0;
-                b0->flags |= VNET_BUFFER_F_LOOP_COUNTER_VALID;
-            }
-            if (!(b1->flags & VNET_BUFFER_F_LOOP_COUNTER_VALID)) {
-                vnet_buffer2(b1)->loop_counter = 0;
-                b1->flags |= VNET_BUFFER_F_LOOP_COUNTER_VALID;
-            }
-
-            vnet_buffer2(b0)->loop_counter++;
-            vnet_buffer2(b1)->loop_counter++;
-
-            if (PREDICT_FALSE(vnet_buffer2(b0)->loop_counter > MAX_LUKPS_PER_PACKET))
-                next0 = IP_LOOKUP_NEXT_DROP;
-            if (PREDICT_FALSE(vnet_buffer2(b1)->loop_counter > MAX_LUKPS_PER_PACKET))
-                next1 = IP_LOOKUP_NEXT_DROP;
-
 	    if (PREDICT_FALSE (lb0->lb_n_buckets > 1))
 	    {
 		flow_hash_config0 = lb0->lb_hash_config;
@@ -809,6 +792,25 @@ lookup_dpo_ip6_inline (vlib_main_t * vm,
 	    vlib_increment_combined_counter
 		(cm, thread_index, lbi1, 1,
 		 vlib_buffer_length_in_chain (vm, b1));
+
+	    if (!(b0->flags & VNET_BUFFER_F_LOOP_COUNTER_VALID))
+	      {
+		vnet_buffer2 (b0)->loop_counter = 0;
+		b0->flags |= VNET_BUFFER_F_LOOP_COUNTER_VALID;
+	      }
+	    if (!(b1->flags & VNET_BUFFER_F_LOOP_COUNTER_VALID))
+	      {
+		vnet_buffer2 (b1)->loop_counter = 0;
+		b1->flags |= VNET_BUFFER_F_LOOP_COUNTER_VALID;
+	      }
+
+	    vnet_buffer2 (b0)->loop_counter++;
+	    vnet_buffer2 (b1)->loop_counter++;
+
+	    if (PREDICT_FALSE (vnet_buffer2 (b0)->loop_counter > MAX_LUKPS_PER_PACKET))
+	      next0 = IP_LOOKUP_NEXT_DROP;
+	    if (PREDICT_FALSE (vnet_buffer2 (b1)->loop_counter > MAX_LUKPS_PER_PACKET))
+	      next1 = IP_LOOKUP_NEXT_DROP;
 
 	    if (PREDICT_FALSE(b0->flags & VLIB_BUFFER_IS_TRACED))
 	    {
