@@ -19,7 +19,22 @@ static char *virtio_input_error_strings[] = {
 #define _(n, s) s,
   foreach_virtio_input_error
 #undef _
+  "rx used ring entry outside the ring -- packet drop",
+  "rx descriptor chain outside the ring -- packet drop",
 };
+
+/*
+ * Errors that belong to the rx entry checks in this file only; the ones in
+ * virtio_inline.h are shared with the tx and refill paths.
+ */
+typedef enum
+{
+  VIRTIO_INPUT_ERROR_USED_RING_ENTRY = VIRTIO_INPUT_N_ERROR,
+  VIRTIO_INPUT_ERROR_DESC_CHAIN,
+} virtio_input_entry_error_t;
+
+STATIC_ASSERT ((u32) VIRTIO_INPUT_ERROR_DESC_CHAIN + 1 == ARRAY_LEN (virtio_input_error_strings),
+	       "virtio input error codes and strings are out of step");
 
 typedef struct
 {
@@ -204,9 +219,13 @@ virtio_n_left_to_process (vnet_virtio_vring_t *vring, const int packed)
     return vring->used->idx - vring->last_used_idx;
 }
 
-static_always_inline u16
-virtio_get_slot_id (vnet_virtio_vring_t *vring, const int packed, u16 last,
-		    u16 mask)
+/*
+ * The id is u16 in a packed descriptor and u32 in a split used ring entry,
+ * and both are written by the device. Return it at full width so the caller
+ * compares the value the device wrote with the ring size before indexing.
+ */
+static_always_inline u32
+virtio_get_slot_id (vnet_virtio_vring_t *vring, const int packed, u16 last, u16 mask)
 {
   if (packed)
     return vring->packed_desc[last].id;
@@ -339,15 +358,62 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    }
 	  u8 l4_proto = 0, l4_hdr_sz = 0;
 	  u8 drop_packet = 0;
+	  u8 chain_bad = 0;
+	  u32 drop_error = VIRTIO_INPUT_ERROR_CSUM_OFFSET;
 	  u16 num_buffers = 1;
 	  vnet_virtio_net_hdr_v1_t *hdr;
-	  u16 slot = virtio_get_slot_id (vring, packed, last, mask);
+	  u32 slot = virtio_get_slot_id (vring, packed, last, mask);
 	  u16 len = virtio_get_len (vring, packed, hdr_sz, last, mask);
+
+	  /*
+	   * The slot is read from the used ring, so it is under the device's
+	   * control. Only ids below the ring size were ever handed out, and
+	   * vring->buffers holds queue_size + 1 entries, so an id at or above
+	   * the ring size names no slot this driver owns. The entry is consumed
+	   * so the walk stays aligned with the used ring, and the frame is
+	   * counted as dropped: the buffer it named is unknown, so none can be
+	   * freed for it.
+	   */
+	  if (PREDICT_FALSE (slot >= vring->queue_size))
+	    {
+	      vlib_error_count (vm, node->node_index, VIRTIO_INPUT_ERROR_USED_RING_ENTRY, 1);
+	      vlib_increment_simple_counter (vnm->interface_main.sw_if_counters +
+					       VNET_INTERFACE_COUNTER_DROP,
+					     thread_index, vif->sw_if_index, 1);
+	      vring->desc_in_use--;
+	      n_left--;
+	      increment_last (last, packed, vring);
+	      continue;
+	    }
+
 	  u32 bi0 = vring->buffers[slot];
 	  vlib_buffer_t *b0 = vlib_get_buffer (vm, bi0);
 	  hdr = vlib_buffer_get_current (b0);
 	  if (hdr_sz == sizeof (vnet_virtio_net_hdr_v1_t))
 	    num_buffers = hdr->num_buffers;
+
+	  /*
+	   * num_buffers is the device's count of the descriptors the frame
+	   * occupies. n_left used ring entries are left to read and
+	   * desc_in_use descriptors are outstanding, both covering the head
+	   * descriptor, and both are u16. A count above either would wrap the
+	   * decrements in the chain walk below and keep it reading entries that
+	   * do not belong to the frame, so a frame claiming more than the ring
+	   * can supply is dropped instead of followed.
+	   */
+	  if (PREDICT_FALSE (num_buffers > clib_min (n_left, vring->desc_in_use)))
+	    {
+	      vlib_error_count (vm, node->node_index, VIRTIO_INPUT_ERROR_DESC_CHAIN, 1);
+	      vlib_increment_simple_counter (vnm->interface_main.sw_if_counters +
+					       VNET_INTERFACE_COUNTER_DROP,
+					     thread_index, vif->sw_if_index, 1);
+	      /* The chain was never linked, so the head owns no segments. */
+	      vlib_buffer_free_one (vm, bi0);
+	      vring->desc_in_use--;
+	      n_left--;
+	      increment_last (last, packed, vring);
+	      continue;
+	    }
 
 	  b0->flags = VLIB_BUFFER_TOTAL_LENGTH_VALID;
 	  b0->current_data = 0;
@@ -380,7 +446,34 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      while (num_buffers > 1)
 		{
 		  increment_last (last, packed, vring);
-		  u16 cslot = virtio_get_slot_id (vring, packed, last, mask);
+		  u32 cslot = virtio_get_slot_id (vring, packed, last, mask);
+
+		  /*
+		   * The chain entry id carries the same bound as the head
+		   * slot: the device can only name slots this driver handed
+		   * out, so an id outside the ring is not a slot to link.
+		   * The entries linked so far hang off b0 and the drop path
+		   * below frees them from there.
+		   *
+		   * increment_last has already walked this entry, and the
+		   * shared drop path below walks once more for the head, so
+		   * the entry is consumed here to keep the walk over exactly
+		   * num_buffers entries. Only the entries after it are left
+		   * for the drain below. The first error recorded wins, so a
+		   * checksum drop keeps its own counter.
+		   */
+		  if (PREDICT_FALSE (cslot >= vring->queue_size))
+		    {
+		      chain_bad = 1;
+		      if (!drop_packet)
+			drop_error = VIRTIO_INPUT_ERROR_DESC_CHAIN;
+		      drop_packet = 1;
+		      vring->desc_in_use--;
+		      num_buffers--;
+		      n_left--;
+		      break;
+		    }
+
 		  /* hdr size is 0 after 1st packet in chain buffers */
 		  u16 clen = virtio_get_len (vring, packed, 0, last, mask);
 		  u32 cbi = vring->buffers[cslot];
@@ -401,17 +494,38 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  num_buffers--;
 		  n_left--;
 		}
-	      len += b0->total_length_not_including_first_buffer;
+
+	      /*
+	       * The bad entry ended the walk above and was already walked by
+	       * increment_last, so it was consumed there. The device still
+	       * wrote the rest of the chain into the used ring; walk those
+	       * entries too, so the next frame starts right after the reported
+	       * chain and the walk covers exactly num_buffers entries. The
+	       * shared drop path below walks once more for the head.
+	       */
+	      if (chain_bad)
+		{
+		  while (num_buffers > 1 && n_left && vring->desc_in_use)
+		    {
+		      increment_last (last, packed, vring);
+		      vring->desc_in_use--;
+		      num_buffers--;
+		      n_left--;
+		    }
+		}
+
+	      if (!drop_packet)
+		len += b0->total_length_not_including_first_buffer;
 	    }
 
 	  /*
-	   * The peer reported header offsets that do not fit in the payload.
-	   * Every descriptor of the chain has been consumed and the whole chain
-	   * is linked from b0, so one free releases it.
+	   * Either the peer reported header offsets that do not fit in the
+	   * payload, or a descriptor id of the chain is outside the ring. The
+	   * chain that was linked is reachable from b0, so one free releases it.
 	   */
 	  if (PREDICT_FALSE (drop_packet))
 	    {
-	      vlib_error_count (vm, node->node_index, VIRTIO_INPUT_ERROR_CSUM_OFFSET, 1);
+	      vlib_error_count (vm, node->node_index, drop_error, 1);
 	      vlib_increment_simple_counter (vnm->interface_main.sw_if_counters +
 					       VNET_INTERFACE_COUNTER_DROP,
 					     thread_index, vif->sw_if_index, 1);
@@ -536,6 +650,6 @@ VLIB_REGISTER_NODE (virtio_input_node) = {
   .flags = VLIB_NODE_FLAG_TRACE_SUPPORTED,
   .type = VLIB_NODE_TYPE_INPUT,
   .state = VLIB_NODE_STATE_INTERRUPT,
-  .n_errors = VIRTIO_INPUT_N_ERROR,
+  .n_errors = ARRAY_LEN (virtio_input_error_strings),
   .error_strings = virtio_input_error_strings,
 };
