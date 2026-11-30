@@ -133,8 +133,8 @@ nsh_pop_inline (vlib_main_t * vm,
           if (PREDICT_FALSE(b0->flags & VLIB_BUFFER_IS_TRACED))
             {
               nsh_input_trace_t *tr = vlib_add_trace(vm, node, b0, sizeof(*tr));
-              clib_memcpy_fast ( &(tr->trace_data), hdr0, (hdr0->length*4) );
-            }
+	      clib_memcpy_fast (&(tr->trace_data), hdr0, ((hdr0->length & NSH_LEN_MASK) * 4));
+	    }
 
 	  /* Process packet 1 */
 	  entry1 = hash_get_mem(nm->nsh_mapping_by_key, &nsp_nsi1);
@@ -182,7 +182,7 @@ nsh_pop_inline (vlib_main_t * vm,
 	  if (PREDICT_FALSE(b1->flags & VLIB_BUFFER_IS_TRACED))
 	    {
 	      nsh_input_trace_t *tr = vlib_add_trace(vm, node, b1, sizeof(*tr));
-	      clib_memcpy_fast ( &(tr->trace_data), hdr1, (hdr1->length*4) );
+	      clib_memcpy_fast (&(tr->trace_data), hdr1, ((hdr1->length & NSH_LEN_MASK) * 4));
 	    }
 
 	  vlib_validate_buffer_enqueue_x2(vm, node, next_index, to_next,
@@ -262,7 +262,7 @@ nsh_pop_inline (vlib_main_t * vm,
 	  if (PREDICT_FALSE(b0->flags & VLIB_BUFFER_IS_TRACED))
 	    {
 	      nsh_input_trace_t *tr = vlib_add_trace(vm, node, b0, sizeof(*tr));
-	      clib_memcpy_fast ( &(tr->trace_data[0]), hdr0, (hdr0->length*4) );
+	      clib_memcpy_fast (&(tr->trace_data[0]), hdr0, ((hdr0->length & NSH_LEN_MASK) * 4));
 	    }
 
 	  vlib_validate_buffer_enqueue_x1(vm, node, next_index, to_next,
