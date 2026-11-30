@@ -6,6 +6,7 @@
 #define SRC_VNET_TLS_TLS_INLINES_H_
 
 #include <vnet/tls/tls.h>
+#include <vppinfra/error.h>
 
 static inline void
 tls_ctx_parse_handle (u32 ctx_handle, u32 *ctx_index, u32 *engine_type)
@@ -75,15 +76,44 @@ static inline u32
 tls_ctx_attach (crypto_engine_type_t engine_type,
 		clib_thread_index_t thread_index, void *ctx)
 {
+  tls_engine_vft_t *vft;
   u32 ctx_index;
-  ctx_index = tls_vfts[engine_type].ctx_attach (thread_index, ctx);
+
+  if (PREDICT_FALSE ((u32) engine_type >= vec_len (tls_vfts)))
+    {
+      clib_warning ("tls engine %u is not registered", (u32) engine_type);
+      return TLS_INVALID_HANDLE;
+    }
+  vft = tls_vfts + engine_type;
+  if (PREDICT_FALSE (!vft->ctx_attach))
+    {
+      clib_warning ("tls engine %u (%s) has no ctx_attach", (u32) engine_type,
+		    vft->name ? vft->name : "unnamed");
+      return TLS_INVALID_HANDLE;
+    }
+  ctx_index = vft->ctx_attach (thread_index, ctx);
   return (((u32) engine_type << TLS_ENGINE_TYPE_SHIFT) | ctx_index);
 }
 
 static inline void *
 tls_ctx_detach (tls_ctx_t *ctx)
 {
-  return tls_vfts[ctx->tls_ctx_engine].ctx_detach (ctx);
+  tls_engine_vft_t *vft;
+
+  if (PREDICT_FALSE (ctx->tls_ctx_engine >= vec_len (tls_vfts)))
+    {
+      clib_warning ("tls session 0x%lx engine %u is not registered", ctx->tls_session_handle,
+		    ctx->tls_ctx_engine);
+      return 0;
+    }
+  vft = tls_vfts + ctx->tls_ctx_engine;
+  if (PREDICT_FALSE (!vft->ctx_detach))
+    {
+      clib_warning ("tls session 0x%lx engine %u (%s) has no ctx_detach", ctx->tls_session_handle,
+		    ctx->tls_ctx_engine, vft->name ? vft->name : "unnamed");
+      return 0;
+    }
+  return vft->ctx_detach (ctx);
 }
 
 static inline int
@@ -133,7 +163,21 @@ tls_ctx_attribute (tls_ctx_t *ctx, u8 is_get, transport_endpt_attr_t *attr)
 static inline int
 tls_reinit_ca_chain (crypto_engine_type_t tls_engine_id)
 {
-  return tls_vfts[tls_engine_id].ctx_reinit_cachain ();
+  tls_engine_vft_t *vft;
+
+  if (PREDICT_FALSE ((u32) tls_engine_id >= vec_len (tls_vfts)))
+    {
+      clib_warning ("tls engine %u is not registered", (u32) tls_engine_id);
+      return -1;
+    }
+  vft = tls_vfts + tls_engine_id;
+  if (PREDICT_FALSE (!vft->ctx_reinit_cachain))
+    {
+      clib_warning ("tls engine %u (%s) has no ctx_reinit_cachain", (u32) tls_engine_id,
+		    vft->name ? vft->name : "unnamed");
+      return -1;
+    }
+  return vft->ctx_reinit_cachain ();
 }
 
 #endif /* SRC_VNET_TLS_TLS_INLINES_H_ */
