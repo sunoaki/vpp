@@ -1047,6 +1047,7 @@ vnet_create_sub_interface (u32 sw_if_index, u32 id,
   vnet_sw_interface_t template;
   uword *p;
   u64 *kp;
+  clib_error_t *error;
 
   hi = vnet_get_sup_hw_interface (vnm, sw_if_index);
 
@@ -1065,8 +1066,14 @@ vnet_create_sub_interface (u32 sw_if_index, u32 id,
   template.sub.eth.outer_vlan_id = outer_vlan_id;
   template.sub.eth.inner_vlan_id = inner_vlan_id;
 
-  if (vnet_create_sw_interface (vnm, &template, sub_sw_if_index))
-    return (VNET_API_ERROR_UNSPECIFIED);
+  error = vnet_create_sw_interface (vnm, &template, sub_sw_if_index);
+  if (error)
+    {
+      /* vnet_create_sw_interface() rolled back its own state; release the
+       * error and keep the status callers expect. */
+      clib_error_free (error);
+      return (VNET_API_ERROR_UNSPECIFIED);
+    }
 
   kp = clib_mem_alloc (sizeof (*kp));
   *kp = sup_and_sub_key;
