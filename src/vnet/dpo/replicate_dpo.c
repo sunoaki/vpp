@@ -187,21 +187,35 @@ replicate_create (u32 n_buckets,
     return (replicate_get_index(replicate_create_i(n_buckets, rep_proto)));
 }
 
-static inline void
-replicate_set_bucket_i (replicate_t *rep,
-                        u32 bucket,
-                        dpo_id_t *buckets,
-                        const dpo_id_t *next)
+/*
+ * rep_flags must say whether any live bucket is a receive DPO, since callers
+ * rely on it to decide whether they need a copy without the local paths.
+ * Deriving it from the whole bucket array makes the flag match the contents
+ * however the buckets were written, which a per-bucket update cannot do: it
+ * only knows about the slot being replaced and misses both the other receive
+ * buckets and buckets dropped by shrinking the array.
+ */
+static void
+replicate_update_has_local (replicate_t *rep, const dpo_id_t *buckets, u32 n_buckets)
 {
-    if (dpo_is_receive(&buckets[bucket]))
+  u32 bucket;
+
+  rep->rep_flags &= ~REPLICATE_FLAGS_HAS_LOCAL;
+
+  for (bucket = 0; bucket < n_buckets; bucket++)
     {
-        rep->rep_flags &= ~REPLICATE_FLAGS_HAS_LOCAL;
+      if (dpo_is_receive (&buckets[bucket]))
+	{
+	  rep->rep_flags |= REPLICATE_FLAGS_HAS_LOCAL;
+	  return;
+	}
     }
-    if (dpo_is_receive(next))
-    {
-        rep->rep_flags |= REPLICATE_FLAGS_HAS_LOCAL;
-    }
-    dpo_stack(DPO_REPLICATE, rep->rep_proto, &buckets[bucket], next);
+}
+
+static inline void
+replicate_set_bucket_i (replicate_t *rep, u32 bucket, dpo_id_t *buckets, const dpo_id_t *next)
+{
+  dpo_stack (DPO_REPLICATE, rep->rep_proto, &buckets[bucket], next);
 }
 
 void
@@ -219,6 +233,7 @@ replicate_set_bucket (index_t repi,
     ASSERT(bucket < rep->rep_n_buckets);
 
     replicate_set_bucket_i(rep, bucket, buckets, next);
+    replicate_update_has_local (rep, buckets, rep->rep_n_buckets);
 }
 
 int
@@ -297,6 +312,8 @@ replicate_fill_buckets (replicate_t *rep,
         ASSERT(bucket < n_buckets);
         replicate_set_bucket_i(rep, bucket++, buckets, &nh->path_dpo);
     }
+
+    replicate_update_has_local (rep, buckets, n_buckets);
 }
 
 static inline void
@@ -528,8 +545,11 @@ replicate_dup (replicate_flags_t flags,
                index_t repi)
 {
     replicate_t *rep, *copy;
+    dpo_id_t *old_buckets, *copy_buckets;
+    dpo_proto_t rep_proto;
+    u16 bucket, pos, n_buckets;
 
-    rep = replicate_get(repi);
+    rep = replicate_get (repi);
 
     if (rep->rep_flags == flags ||
         flags & REPLICATE_FLAGS_HAS_LOCAL)
@@ -539,49 +559,66 @@ replicate_dup (replicate_flags_t flags,
          */
         return (repi);
     }
-    else
-    {
-        /*
-         * caller doesn't want the local paths that the original has
-         */
-        if (rep->rep_n_buckets == 1)
-        {
-            /*
-             * original has only one bucket that is the local, so create
-             * a new one with only the drop
-             */
-            copy = replicate_create_i (1, rep->rep_proto);
 
-            replicate_set_bucket_i(copy, 0,
-                                   replicate_get_buckets(copy),
-                                   drop_dpo_get(rep->rep_proto));
-        }
-        else
-        {
-            dpo_id_t *old_buckets, *copy_buckets;
-            u16 bucket, pos;
+    /*
+     * replicate_create_i below can grow the pool and move rep, so take what is
+     * needed from it up front.
+     */
+    rep_proto = rep->rep_proto;
 
-            copy = replicate_create_i(rep->rep_n_buckets - 1,
-                                      rep->rep_proto);
+    /*
+     * the copy has one bucket per non-receive bucket of the original, so count
+     * them and size the copy from that. sizing it as n_buckets - 1 puts one
+     * bucket past the end when the original has no receive bucket, and leaves
+     * one slot unwritten for each receive bucket beyond the first, which the
+     * data path still clones.
+     */
+    old_buckets = replicate_get_buckets (rep);
+    n_buckets = 0;
 
-            rep = replicate_get(repi);
-            old_buckets = replicate_get_buckets(rep);
-            copy_buckets = replicate_get_buckets(copy);
-            pos = 0;
+    for (bucket = 0; bucket < rep->rep_n_buckets; bucket++)
+      {
+	if (!dpo_is_receive (&old_buckets[bucket]))
+	  {
+	    n_buckets++;
+	  }
+      }
 
-            for (bucket = 0; bucket < rep->rep_n_buckets; bucket++)
-            {
-                if (!dpo_is_receive(&old_buckets[bucket]))
-                {
-                    replicate_set_bucket_i(copy, pos, copy_buckets,
-                                           (&old_buckets[bucket]));
-                    pos++;
-                }
-            }
-        }
-    }
+    if (0 == n_buckets)
+      {
+	/*
+	 * every bucket is local, so the copy has nothing to replicate to.
+	 * stack on the drop, which is where a replicate with no buckets sends
+	 * packets anyway.
+	 */
+	copy = replicate_create_i (1, rep_proto);
 
-    return (replicate_get_index(copy));
+	replicate_set_bucket_i (copy, 0, replicate_get_buckets (copy), drop_dpo_get (rep_proto));
+
+	return (replicate_get_index (copy));
+      }
+
+    copy = replicate_create_i (n_buckets, rep_proto);
+
+    /*
+     * replicate_create_i may have grown the pool, which moves rep and the
+     * inline buckets it holds.
+     */
+    rep = replicate_get (repi);
+    old_buckets = replicate_get_buckets (rep);
+    copy_buckets = replicate_get_buckets (copy);
+    pos = 0;
+
+    for (bucket = 0; bucket < rep->rep_n_buckets; bucket++)
+      {
+	if (!dpo_is_receive (&old_buckets[bucket]))
+	  {
+	    replicate_set_bucket_i (copy, pos, copy_buckets, (&old_buckets[bucket]));
+	    pos++;
+	  }
+      }
+
+    return (replicate_get_index (copy));
 }
 
 static void
