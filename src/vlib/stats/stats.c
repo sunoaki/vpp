@@ -207,14 +207,10 @@ vlib_stats_set_entry_name (vlib_stats_entry_t *e, char *s)
 {
   u32 i, len = VLIB_STATS_MAX_NAME_SZ - 1;
 
-  for (i = 0; i < len; i++)
-    {
-      e->name[i] = s[i];
-      if (s[i] == 0)
-	return;
-    }
-  ASSERT (i < VLIB_STATS_MAX_NAME_SZ - 1);
-  s[i] = 0;
+  for (i = 0; i < len && s[i]; i++)
+    e->name[i] = s[i];
+
+  e->name[i] = 0;
 }
 
 static u32
@@ -529,7 +525,7 @@ vlib_stats_add_symlink (u32 entry_index, u32 vector_index, char *fmt, ...)
 {
   vlib_stats_segment_t *sm = vlib_stats_get_segment ();
   vlib_stats_shared_header_t *shared_header = sm->shared_header;
-  vlib_stats_entry_t e;
+  vlib_stats_entry_t e = { 0 };
   va_list va;
   u8 *name;
 
@@ -539,6 +535,8 @@ vlib_stats_add_symlink (u32 entry_index, u32 vector_index, char *fmt, ...)
   va_start (va, fmt);
   name = va_format (0, fmt, &va);
   va_end (va);
+
+  vlib_stats_segment_lock ();
 
   if (vlib_stats_find_entry_index ("%v", name) == STAT_SEGMENT_INDEX_INVALID)
     {
@@ -554,6 +552,8 @@ vlib_stats_add_symlink (u32 entry_index, u32 vector_index, char *fmt, ...)
     }
   else
     vector_index = ~0;
+
+  vlib_stats_segment_unlock ();
 
   vec_free (name);
   return vector_index;
@@ -900,8 +900,7 @@ vlib_stats_ring_get_schema (u32 entry_index, u32 thread_index,
     *schema_size = metadata->schema_size;
   if (schema_data)
     {
-      void *schema_location = (u8 *) ring_buffer + ring_buffer->data_offset +
-			      metadata->schema_offset;
+      void *schema_location = (u8 *) ring_buffer + metadata->schema_offset;
       clib_memcpy_fast (schema_data, schema_location, metadata->schema_size);
     }
 
