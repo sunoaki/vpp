@@ -576,6 +576,12 @@ times_power_of_ten (f64 x, int n)
 
 }
 
+/* Largest exponent accepted by unformat_float.  The exponent is narrowed
+   to the int step count of times_power_of_ten, so a bigger one either
+   wraps to a negative value or spins that loop for a very long time.  No
+   realistic spelling needs more. */
+#define UNFORMAT_FLOAT_MAX_EXPONENT 1000
+
 static uword
 unformat_float (unformat_input_t * input, va_list * va)
 {
@@ -595,7 +601,11 @@ unformat_float (unformat_input_t * input, va_list * va)
 	{
 	case '-':
 	  if (value_index == 2 && n_digits[2] == 0)
-	    /* sign of exponent: it's ok. */ ;
+	    {
+	      /* sign of exponent: at most one, right after 'e' */
+	      if (sign_index >= ARRAY_LEN (signs))
+		goto error;
+	    }
 
 	  else if (value_index < 2 && n_digits[0] > 0)
 	    {
@@ -612,7 +622,11 @@ unformat_float (unformat_input_t * input, va_list * va)
 
 	case '+':
 	  if (value_index == 2 && n_digits[2] == 0)
-	    /* sign of exponent: it's ok. */ ;
+	    {
+	      /* sign of exponent: at most one, right after 'e' */
+	      if (sign_index >= ARRAY_LEN (signs))
+		goto error;
+	    }
 
 	  else if (value_index < 2 && n_digits[0] > 0)
 	    {
@@ -682,6 +696,11 @@ done:
     /* The leading sign covers the whole number, fraction included. */
     if (signs[0])
       f_values[0] = -f_values[0];
+
+    /* Bound the exponent before it narrows to times_power_of_ten's int:
+       larger inputs either wrap or spin that loop for a very long time. */
+    if (values[2] > UNFORMAT_FLOAT_MAX_EXPONENT)
+      goto error;
 
     expon = values[2];
     if (signs[1])
