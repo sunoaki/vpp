@@ -63,6 +63,13 @@ __all__ = (
     "VPPApiClient",
 )
 
+# Message header carrying the request context, shared by every has_context()
+# call instead of building a VPPType per incoming message.
+header_with_context = VPPType(
+    "header_with_context",
+    [["u16", "msgid"], ["u32", "client_index"], ["u32", "context"]],
+)
+
 
 def metaclass(metaclass):
     @functools.wraps(metaclass)
@@ -699,12 +706,7 @@ class VPPApiClient:
         if len(msg) < 10:
             return False
 
-        header = VPPType(
-            "header_with_context",
-            [["u16", "msgid"], ["u32", "client_index"], ["u32", "context"]],
-        )
-
-        (i, ci, context), size = header.unpack(msg, 0)
+        (i, ci, context), size = header_with_context.unpack(msg, 0)
 
         if self.id_names[i] == "rx_thread_exit":
             return
