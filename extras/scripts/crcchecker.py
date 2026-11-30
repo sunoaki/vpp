@@ -117,8 +117,10 @@ def filelist_from_patchset(pattern):
     """Returns list of api files in changeset and the list of api
     files they import."""
     filelist = []
+    # --no-renames: rename detection reports only the new path, which leaves the
+    # old path out of the list and its old CRCs out of the comparison
     git_cmd = (
-        "((git diff HEAD~1.. --name-only;git ls-files -m) | "
+        "((git diff --no-renames HEAD~1.. --name-only;git ls-files -m) | "
         'sort -u | grep "\\.api$")'
     )
     try:
