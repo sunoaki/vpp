@@ -31,6 +31,7 @@ static char * bier_lookup_error_strings[] = {
 #define bier_error(n,s) s,
 #include <vnet/bier/bier_lookup_error.def>
 #undef bier_error
+    "invalid header",
 };
 
 /*
@@ -51,6 +52,7 @@ typedef enum {
 #define bier_error(n,s) BIER_LOOKUP_ERROR_##n,
 #include <vnet/bier/bier_lookup_error.def>
 #undef bier_error
+    BIER_LOOKUP_ERROR_INVALID_HEADER,
     BIER_LOOKUP_N_ERROR,
 } bier_lookup_error_t;
 
@@ -134,7 +136,27 @@ bier_lookup (vlib_main_t * vm,
             bier_bit_string_init(&bbs,
                                  bt0->bt_id.bti_hdr_len,
                                  buckets_copy);
-            memcpy(bbs.bbs_buckets, bh0->bh_bit_string, bbs.bbs_len);
+
+            /*
+             * the bit-string sits behind the fixed part of the header
+             * and its length comes from the table rather than from the
+             * packet, so the packet has to be long enough for both
+             * before those bytes are copied out of it. A packet that is
+             * not carries no bit positions to walk, so nothing is
+             * copied and the drop path below handles it.
+             */
+            if (PREDICT_FALSE(b0->current_length <
+                              sizeof(bier_hdr_t) + bbs.bbs_len))
+            {
+                vlib_node_increment_counter(vm, node->node_index,
+                                            BIER_LOOKUP_ERROR_INVALID_HEADER,
+                                            1);
+                num_buckets = 0;
+            }
+            else
+            {
+                memcpy(bbs.bbs_buckets, bh0->bh_bit_string, bbs.bbs_len);
+            }
 
             /*
              * reset the fmask storage vector

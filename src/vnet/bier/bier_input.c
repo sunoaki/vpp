@@ -46,6 +46,10 @@ bier_hdr_validate (bier_hdr_t *bier_hdr,
      * checks:
      *  - the version field must be 1
      *  - the header length matches the length expected
+     *
+     * both fields are read from the bytes the caller has swapped to
+     * host order, so the caller has to check that those bytes are
+     * present before it calls this function
      */
     if (PREDICT_FALSE((BIER_HDR_VERSION_1 != bier_hdr_get_version(bier_hdr)) ||
                       (expected_length != bier_hdr_get_len_id(bier_hdr)))) {
@@ -94,7 +98,6 @@ bier_input (vlib_main_t * vm,
 
             b0 = vlib_get_buffer (vm, bi0);
             bh0 = vlib_buffer_get_current (b0);
-            bier_hdr_ntoh(bh0);
 
             /*
              * In the MPLS decap node we squirrelled away the
@@ -103,12 +106,22 @@ bier_input (vlib_main_t * vm,
             bt_index0 = vnet_buffer(b0)->ip.adj_index[VLIB_TX];
             bt0 = bier_table_get(bt_index0);
 
-            if (PREDICT_TRUE(bier_hdr_validate(bh0, bt0->bt_id.bti_hdr_len)))
+            if (PREDICT_FALSE(b0->current_length < sizeof(bier_hdr_t)))
             {
-                next0 = BIER_INPUT_NEXT_BIER_LOOKUP;
-            } else {
                 next0 = BIER_INPUT_NEXT_DROP;
                 b0->error = node->errors[BIER_INPUT_ERROR_INVALID_HEADER];
+            }
+            else
+            {
+                bier_hdr_ntoh(bh0);
+
+                if (PREDICT_TRUE(bier_hdr_validate(bh0, bt0->bt_id.bti_hdr_len)))
+                {
+                    next0 = BIER_INPUT_NEXT_BIER_LOOKUP;
+                } else {
+                    next0 = BIER_INPUT_NEXT_DROP;
+                    b0->error = node->errors[BIER_INPUT_ERROR_INVALID_HEADER];
+                }
             }
 
             if (PREDICT_FALSE(b0->flags & VLIB_BUFFER_IS_TRACED))
