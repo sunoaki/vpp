@@ -177,8 +177,8 @@ dump_mactime_table (mt_main_t * mm)
 
 }
 
-static void
-scrape_stats_segment (mt_main_t * mm)
+static int
+scrape_stats_segment (mt_main_t *mm)
 {
   vlib_counter_t **counters_by_thread;
   vlib_counter_t *counters;
@@ -198,7 +198,7 @@ scrape_stats_segment (mt_main_t * mm)
 
   /* Nothing to do... */
   if (vec_len (pool_indices) == 0)
-    return;
+    return 0;
 
 again1:
 
@@ -208,6 +208,13 @@ again1:
       need_update2 = 1;
       vec_free (mm->ls_result1);
       mm->ls_result1 = stat_segment_ls (mm->pattern1);
+
+      if (mm->ls_result1 == 0 || vec_len (mm->ls_result1) == 0)
+	{
+	  clib_warning ("stat segment lookup '%s' failed", (char *) mm->pattern1[0]);
+	  vec_free (mm->ls_result1);
+	  return -1;
+	}
     }
 
   stat_segment_access_start (&sa, sm);
@@ -232,7 +239,7 @@ again1:
     }
 
   /* Ugh, segment changed during access. Try again */
-  if (stat_segment_access_end (&sa, sm))
+  if (!stat_segment_access_end (&sa, sm))
     goto again1;
 
   /* Has directory been updated? */
@@ -240,6 +247,13 @@ again1:
     {
       vec_free (mm->ls_result2);
       mm->ls_result2 = stat_segment_ls (mm->pattern2);
+
+      if (mm->ls_result2 == 0 || vec_len (mm->ls_result2) == 0)
+	{
+	  clib_warning ("stat segment lookup '%s' failed", (char *) mm->pattern2[0]);
+	  vec_free (mm->ls_result2);
+	  return -1;
+	}
     }
 
 again2:
@@ -264,8 +278,10 @@ again2:
 	}
     }
   /* Ugh, segment changed during access. Try again */
-  if (stat_segment_access_end (&sa, sm))
+  if (!stat_segment_access_end (&sa, sm))
     goto again2;
+
+  return 0;
 }
 
 static u8 *
@@ -479,8 +495,8 @@ main (int argc, char **argv)
   while (1)
     {
       dump_mactime_table (mm);
-      scrape_stats_segment (mm);
-      print_device_table (mm);
+      if (scrape_stats_segment (mm) == 0)
+	print_device_table (mm);
       unix_sleep (5.0);
     }
   return 0;
