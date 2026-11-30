@@ -21,8 +21,12 @@ static interface_rx_dpo_t *
 interface_rx_dpo_alloc (void)
 {
     interface_rx_dpo_t *ido;
+    vlib_main_t *vm;
+    u8 did_barrier_sync;
 
+    dpo_pool_barrier_sync (vm, interface_rx_dpo_pool, did_barrier_sync);
     pool_get(interface_rx_dpo_pool, ido);
+    dpo_pool_barrier_release (vm, did_barrier_sync);
 
     return (ido);
 }
