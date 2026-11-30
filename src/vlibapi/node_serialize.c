@@ -33,6 +33,89 @@ static char *state_strings[] = {
 };
 
 /*
+ * Bytes left in the stream, clamped at zero so a stream position past the
+ * end of the buffer cannot underflow into a huge count.
+ */
+static inline uword
+unserialize_bytes_left (serialize_main_t *sm)
+{
+  if (sm->stream.current_buffer_index >= sm->stream.n_buffer_bytes)
+    return 0;
+  return sm->stream.n_buffer_bytes - sm->stream.current_buffer_index;
+}
+
+/*
+ * True once a read has run past the end of the buffer. An over-read is served
+ * from the private overflow buffer, so the bytes-left count alone would not
+ * reveal it and a truncated stream could decode as zero-padded values.
+ */
+static inline int
+unserialize_overran (serialize_main_t *sm)
+{
+  return vec_len (sm->stream.overflow_buffer) > 0;
+}
+
+/*
+ * Release a partially decoded graph. Nodes are allocated one by one, so a
+ * decode that fails part way through has to free whatever it already built.
+ */
+static void
+free_nodes_by_thread (vlib_node_t ***nodes_by_thread)
+{
+  vlib_node_t **nodes;
+  vlib_node_t *node;
+  uword i, j;
+
+  for (i = 0; i < vec_len (nodes_by_thread); i++)
+    {
+      nodes = nodes_by_thread[i];
+
+      for (j = 0; j < vec_len (nodes); j++)
+	{
+	  node = nodes[j];
+	  /*
+	   * vec_validate zeroes the vector, so a decode that fails part way
+	   * through a thread leaves the nodes it never reached null.
+	   */
+	  if (node == 0)
+	    continue;
+	  vec_free (node->name);
+	  vec_free (node->next_nodes);
+	  vec_free (node);
+	}
+      vec_free (nodes);
+    }
+  vec_free (nodes_by_thread);
+}
+
+/*
+ * Read a name the way vlib_node_serialize writes it: a length followed by
+ * that many bytes and no terminator. unserialize_cstring sizes its vector
+ * from the length alone, so a length near 2^32 asks for a multi-GB
+ * allocation before the read is ever attempted. Check the length against the
+ * bytes actually left first. Returns 0 on success, -1 if the length runs past
+ * the end of the stream.
+ */
+static int
+unserialize_node_name (serialize_main_t *sm, u8 **name)
+{
+  u64 len = unserialize_likely_small_unsigned_integer (sm);
+  u8 *p;
+
+  *name = 0;
+  if (len == 0)
+    return 0;
+
+  if (len > unserialize_bytes_left (sm))
+    return -1;
+
+  p = unserialize_get (sm, len);
+  vec_validate (*name, len); /* len + 1 bytes, the extra one stays zero */
+  clib_memcpy_fast (*name, p, len);
+  return 0;
+}
+
+/*
  * Serialize a vlib_node_main_t. Appends the result to vector.
  * Pass 0 to create a new vector, use vec_reset_length(vector)
  * to recycle a vector / avoid memory allocation, etc.
@@ -108,7 +191,7 @@ vlib_node_serialize (vlib_main_t * vm, vlib_node_t *** node_dups, u8 * vector,
 		state_code = STATE_INTERRUPT_WAIT;
 	    }
 
-	  /* See unserialize_cstring */
+	  /* See unserialize_node_name */
 	  name_bytes = vec_len (n->name);
 	  serialize_likely_small_unsigned_integer (sm, name_bytes);
 	  namep = serialize_get (sm, name_bytes);
@@ -153,19 +236,26 @@ vlib_node_t ***
 vlib_node_unserialize (u8 * vector)
 {
   serialize_main_t _sm, *sm = &_sm;
-  u32 nnodes, nnexts;
+  u64 nnodes, nnexts;
   u64 nstat_vms;
   uword n_bytes;
   vlib_node_t *node;
   vlib_node_t **nodes;
   vlib_node_t ***nodes_by_thread = 0;
-  u64 i;
-  int j, k;
+  u64 i = 0, j = 0, k = 0;
   u64 l, v, c, d;
-  state_string_enum_t state_code;
+  u64 state_code;
   int stats_present;
 
-  serialize_open_vector (sm, vector);
+  /*
+   * Open the stream for reading only. serialize_open_vector installs the
+   * vector write callback, which grows the buffer when a read runs past the
+   * end; for an input vector that reallocates memory the caller is holding
+   * a pointer to. unserialize_open_data leaves the callback null, so an
+   * over-read is padded from the private overflow buffer and the caller's
+   * vector is left alone.
+   */
+  unserialize_open_data (sm, vector, vec_len (vector));
 
   nstat_vms = unserialize_likely_small_unsigned_integer (sm);
 
@@ -185,7 +275,7 @@ vlib_node_unserialize (u8 * vector)
    * and kept that way, so a value above 2^32 is rejected here instead of
    * being truncated into a smaller, wrong count.
    */
-  n_bytes = sm->stream.n_buffer_bytes - sm->stream.current_buffer_index;
+  n_bytes = unserialize_bytes_left (sm);
   if (nstat_vms > n_bytes)
     {
       clib_warning ("node graph thread count %llu exceeds %llu remaining "
@@ -199,15 +289,25 @@ vlib_node_unserialize (u8 * vector)
 
   for (i = 0; i < nstat_vms; i++)
     {
+      /*
+       * A per-thread count is a whole number of bytes in the stream, so a
+       * stream with nothing left cannot hold one.
+       */
+      if (unserialize_bytes_left (sm) == 0)
+	goto inconsistent;
+
       nnodes = unserialize_likely_small_unsigned_integer (sm);
 
       /*
-       * A thread can serialize with no nodes. The count is read into a
-       * u32, so subtracting one from a zero count would wrap to ~0 and
-       * size the vector for 2^32 pointers, which is the wrap the thread
-       * count above is guarded against. Leave this thread's vector null
-       * and let the node loop below skip it, as the next count does.
+       * A thread can serialize with no nodes. The count is kept as u64 so a
+       * value above 2^32 cannot be truncated into a smaller, wrong count, and
+       * a count larger than the bytes left cannot be genuine: every node
+       * needs at least one byte for its name length. Both are checked before
+       * vec_validate sizes a vector from the count.
        */
+      if (nnodes > unserialize_bytes_left (sm))
+	goto inconsistent;
+
       nodes = 0;
       if (nnodes > 0)
 	vec_validate (nodes, nnodes - 1);
@@ -219,13 +319,33 @@ vlib_node_unserialize (u8 * vector)
 	  vec_validate (node, 0);
 	  nodes[j] = node;
 
-	  unserialize_cstring (sm, (char **) &(node->name));
+	  if (unserialize_node_name (sm, &node->name) != 0)
+	    goto inconsistent;
+
+	  /*
+	   * state_code indexes state_strings, so it has to be inside the table.
+	   * The serializer only ever writes STATE_DONE..STATE_INTERNAL, and the
+	   * state_string pointer is borrowed from the table and never freed by a
+	   * caller, so a value outside it means this stream was not written by a
+	   * node graph serializer this build understands. Reject the graph
+	   * rather than clamp to a plausible-looking state.
+	   */
 	  state_code = unserialize_likely_small_unsigned_integer (sm);
+	  if (state_code >= ARRAY_LEN (state_strings))
+	    goto inconsistent;
 	  node->state_string = (u8 *) state_strings[state_code];
 
 	  node->type = unserialize_likely_small_unsigned_integer (sm);
 	  node->flags = unserialize_likely_small_unsigned_integer (sm);
+
+	  /*
+	   * Each next index takes at least one byte, so the same bound as the
+	   * node count keeps a near-2^32 count from sizing the vector for tens
+	   * of GB.
+	   */
 	  nnexts = unserialize_likely_small_unsigned_integer (sm);
+	  if (nnexts > unserialize_bytes_left (sm))
+	    goto inconsistent;
 	  if (nnexts > 0)
 	    vec_validate (node->next_nodes, nnexts - 1);
 	  for (k = 0; k < nnexts; k++)
@@ -255,7 +375,23 @@ vlib_node_unserialize (u8 * vector)
 	    }
 	}
     }
+
+  /*
+   * The last node's stats reads are fixed-width and cannot be bounded by the
+   * counts, so check here that the stream actually held them.
+   */
+  if (unserialize_overran (sm))
+    goto inconsistent;
+
   return nodes_by_thread;
+
+inconsistent:
+  clib_warning ("node graph stream is inconsistent at thread %llu node %llu, "
+		"ignoring the graph",
+		(unsigned long long) i, (unsigned long long) j);
+  free_nodes_by_thread (nodes_by_thread);
+  vec_free (sm->stream.overflow_buffer);
+  return 0;
 }
 
 #if TEST_CODE
@@ -336,19 +472,7 @@ test_node_serialize_command_fn (vlib_main_t * vm,
 	}
     }
 
-  for (j = 0; j < vec_len (nodes_by_thread); j++)
-    {
-      nodes = nodes_by_thread[j];
-
-      for (i = 0; i < vec_len (nodes); i++)
-	{
-	  vec_free (nodes[i]->name);
-	  vec_free (nodes[i]->next_nodes);
-	  vec_free (nodes[i]);
-	}
-      vec_free (nodes);
-    }
-  vec_free (nodes_by_thread);
+  free_nodes_by_thread (nodes_by_thread);
 
   return 0;
 }
