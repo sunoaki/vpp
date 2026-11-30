@@ -142,6 +142,8 @@ ssvm_client_init_shm (ssvm_private_t * ssvm)
 	goto map_it;
     }
   clib_warning ("client timeout");
+  if (ssvm_fd >= 0)
+    close (ssvm_fd);
   return SSVM_API_ERROR_CLIENT_TIMEOUT;
 
 map_it:
