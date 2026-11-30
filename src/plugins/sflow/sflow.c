@@ -24,6 +24,10 @@
 sflow_main_t sflow_main;
 vlib_log_class_t sflow_logger;
 
+/* Give up after this many failed stat segment reads instead of retrying
+   forever against a segment whose update never completes. */
+#define SFLOW_STAT_MAX_ATTEMPTS 5
+
 static void
 sflow_stat_segment_client_init (void)
 {
@@ -132,14 +136,20 @@ update_counters (sflow_main_t *smp, sflow_per_interface_data_t *sfif)
   // This gives us a list of stat integers
   u32 *stats = stat_segment_ls (NULL);
   stat_segment_data_t *res = NULL;
+  u32 attempts = 0;
   // read vector of stat_segment_data_t objects
 retry:
   res = stat_segment_dump (stats);
   if (res == NULL)
     {
-      /* Memory layout has changed */
-      if (stats)
-	vec_free (stats);
+      /* Memory layout has changed or the segment access timed out */
+      if (++attempts >= SFLOW_STAT_MAX_ATTEMPTS)
+	{
+	  SFLOW_WARN ("stat segment dump failed after %u attempts", attempts);
+	  vec_free (stats);
+	  return;
+	}
+      vec_free (stats);
       stats = stat_segment_ls (NULL);
       goto retry;
     }

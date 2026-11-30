@@ -13,6 +13,10 @@
 
 static prom_main_t prom_main;
 
+/* Give up after this many failed stat segment reads instead of retrying
+   forever against a segment whose update never completes. */
+#define PROM_STAT_MAX_ATTEMPTS 5
+
 static u8 *
 make_stat_name (char *name)
 {
@@ -125,6 +129,7 @@ scrape_stats_segment (u8 *s, u8 **patterns, u8 used_only)
 {
   stat_segment_data_t *res;
   static u32 *stats = 0;
+  u32 attempts = 0;
   int i;
 
   stats = stat_segment_ls (patterns);
@@ -132,9 +137,14 @@ scrape_stats_segment (u8 *s, u8 **patterns, u8 used_only)
 retry:
   res = stat_segment_dump (stats);
   if (res == 0)
-    { /* Memory layout has changed */
-      if (stats)
-	vec_free (stats);
+    { /* Memory layout has changed or the segment access timed out */
+      if (++attempts >= PROM_STAT_MAX_ATTEMPTS)
+	{
+	  clib_warning ("stat segment dump failed after %u attempts", attempts);
+	  vec_free (stats);
+	  return s;
+	}
+      vec_free (stats);
       stats = stat_segment_ls (patterns);
       goto retry;
     }
