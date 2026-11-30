@@ -72,6 +72,37 @@ done:
   vec_free (path);
 }
 
+/*
+ * The plugin paths cannot be parsed on the temporary heap: that heap is
+ * destroyed before the main heap exists, which would leave both pointers
+ * dangling. Parse them here instead, once config lives on the main heap.
+ */
+static void
+vpp_parse_plugin_paths (const char *config, u32 config_len)
+{
+  unformat_input_t input;
+  u8 *s = 0, *v = 0;
+
+  unformat_init_string (&input, config, (int) config_len);
+
+  while (unformat_check_input (&input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (&input, "plugin_path %s", &vlib_plugin_path))
+	;
+      else if (unformat (&input, "test_plugin_path %s", &vat_plugin_path))
+	;
+      else if (!unformat (&input, "%s %v", &s, &v))
+	break;
+
+      vec_reset_length (s);
+      vec_reset_length (v);
+    }
+
+  vec_free (s);
+  vec_free (v);
+  unformat_free (&input);
+}
+
 static void
 print_help (const char *progname)
 {
@@ -268,12 +299,7 @@ main (int argc, char *argv[])
 
   while (unformat_check_input (&input) != UNFORMAT_END_OF_INPUT)
     {
-      if (unformat (&input, "plugin_path %s", &vlib_plugin_path))
-	;
-      else if (unformat (&input, "test_plugin_path %s", &vat_plugin_path))
-	;
-      else if (unformat (&input, "memory %U", unformat_vlib_cli_sub_input,
-			 &sub_input))
+      if (unformat (&input, "memory %U", unformat_vlib_cli_sub_input, &sub_input))
 	{
 	  while (unformat_check_input (&sub_input) != UNFORMAT_END_OF_INPUT)
 	    {
@@ -406,6 +432,8 @@ main (int argc, char *argv[])
 #if VPP_API_TEST_BUILTIN > 0
   vat_plugin_hash_create ();
 #endif
+
+  vpp_parse_plugin_paths ((const char *) config, vec_len (config));
 
   if (!vlib_plugin_path)
     vpp_find_plugin_path ();
