@@ -8,6 +8,39 @@
 #include <vnet/plugin/plugin.h>
 #include <nsh/nsh.h>
 
+/* Numbered after the shared NSH errors so that their codes do not shift. */
+enum
+{
+  NSH_NODE_ERROR_BAD_LEN = NSH_NODE_N_ERROR,
+  NSH_NODE_ERROR_NO_PUSH_ROOM,
+};
+
+/* The NSH length field is packet data: a value below the base header leaves no
+ * usable header, and a value past the chain makes the caller advance over bytes
+ * vlib does not hold. The chain length is the semantic bound because a header
+ * may span buffers; current_length bounds the single-buffer advance, which
+ * would otherwise wrap when the header crosses into the next buffer. */
+always_inline u8
+nsh_header_len_ok (vlib_main_t *vm, vlib_buffer_t *b, u32 header_len)
+{
+  return header_len >= sizeof (nsh_base_header_t) &&
+	 header_len <= vlib_buffer_length_in_chain (vm, b) && header_len <= b->current_length;
+}
+
+/* Moving current_data backwards is bounded by the buffer pre-data alone, so a
+ * rewrite header longer than that space would put current_data in front of the
+ * data area and the copy would write outside the packet. */
+always_inline u8
+nsh_buffer_push_header (vlib_buffer_t *b, nsh_base_header_t *hdr, u32 len)
+{
+  if ((i32) len > (i32) b->current_data + VLIB_BUFFER_PRE_DATA_SIZE)
+    return 0;
+
+  vlib_buffer_advance (b, -(word) len);
+  clib_memcpy_fast (vlib_buffer_get_current (b), hdr, (word) len);
+  return 1;
+}
+
 always_inline void
 nsh_md2_encap (vlib_buffer_t * b, nsh_base_header_t * hdr,
 	       nsh_entry_t * nsh_entry)
@@ -262,6 +295,11 @@ nsh_input_map (vlib_main_t * vm,
 	    {
 	      nsp_nsi0 = hdr0->nsp_nsi;
 	      header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
+	      if (PREDICT_FALSE (!nsh_header_len_ok (vm, b0, header_len0)))
+		{
+		  error0 = NSH_NODE_ERROR_BAD_LEN;
+		  goto trace0;
+		}
 	      ttl0 = (hdr0->ver_o_c & NSH_TTL_H4_MASK) << 2 |
 		(hdr0->length & NSH_TTL_L2_MASK) >> 6;
 	      ttl0 = ttl0 - 1;
@@ -393,9 +431,13 @@ nsh_input_map (vlib_main_t * vm,
 	      /* After processing, md2's length may be varied */
 	      encap_hdr_len0 = nsh_entry0->rewrite_size;
 	      /* Push new NSH header */
-	      vlib_buffer_advance (b0, -(word) encap_hdr_len0);
+	      if (PREDICT_FALSE (!nsh_buffer_push_header (b0, encap_hdr0, encap_hdr_len0)))
+		{
+		  error0 = NSH_NODE_ERROR_NO_PUSH_ROOM;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace0;
+		}
 	      hdr0 = vlib_buffer_get_current (b0);
-	      clib_memcpy_fast (hdr0, encap_hdr0, (word) encap_hdr_len0);
 
 	      goto trace0;
 	    }
@@ -405,9 +447,13 @@ nsh_input_map (vlib_main_t * vm,
 	      /* After processing, md2's length may be varied */
 	      encap_hdr_len0 = nsh_entry0->rewrite_size;
 	      /* Push new NSH header */
-	      vlib_buffer_advance (b0, -(word) encap_hdr_len0);
+	      if (PREDICT_FALSE (!nsh_buffer_push_header (b0, encap_hdr0, encap_hdr_len0)))
+		{
+		  error0 = NSH_NODE_ERROR_NO_PUSH_ROOM;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace0;
+		}
 	      hdr0 = vlib_buffer_get_current (b0);
-	      clib_memcpy_fast (hdr0, encap_hdr0, (word) encap_hdr_len0);
 
 	      /* Manipulate MD2 */
 	      if (PREDICT_FALSE (nsh_entry0->nsh_base.md_type == 2))
@@ -433,6 +479,11 @@ nsh_input_map (vlib_main_t * vm,
 	    {
 	      nsp_nsi1 = hdr1->nsp_nsi;
 	      header_len1 = (hdr1->length & NSH_LEN_MASK) * 4;
+	      if (PREDICT_FALSE (!nsh_header_len_ok (vm, b1, header_len1)))
+		{
+		  error1 = NSH_NODE_ERROR_BAD_LEN;
+		  goto trace1;
+		}
 	      ttl1 = (hdr1->ver_o_c & NSH_TTL_H4_MASK) << 2 |
 		(hdr1->length & NSH_TTL_L2_MASK) >> 6;
 	      ttl1 = ttl1 - 1;
@@ -564,9 +615,13 @@ nsh_input_map (vlib_main_t * vm,
 	      /* After processing, md2's length may be varied */
 	      encap_hdr_len1 = nsh_entry1->rewrite_size;
 	      /* Push new NSH header */
-	      vlib_buffer_advance (b1, -(word) encap_hdr_len1);
+	      if (PREDICT_FALSE (!nsh_buffer_push_header (b1, encap_hdr1, encap_hdr_len1)))
+		{
+		  error1 = NSH_NODE_ERROR_NO_PUSH_ROOM;
+		  next1 = NSH_NODE_NEXT_DROP;
+		  goto trace1;
+		}
 	      hdr1 = vlib_buffer_get_current (b1);
-	      clib_memcpy_fast (hdr1, encap_hdr1, (word) encap_hdr_len1);
 
 	      goto trace1;
 	    }
@@ -576,9 +631,13 @@ nsh_input_map (vlib_main_t * vm,
 	      /* After processing, md2's length may be varied */
 	      encap_hdr_len1 = nsh_entry1->rewrite_size;
 	      /* Push new NSH header */
-	      vlib_buffer_advance (b1, -(word) encap_hdr_len1);
+	      if (PREDICT_FALSE (!nsh_buffer_push_header (b1, encap_hdr1, encap_hdr_len1)))
+		{
+		  error1 = NSH_NODE_ERROR_NO_PUSH_ROOM;
+		  next1 = NSH_NODE_NEXT_DROP;
+		  goto trace1;
+		}
 	      hdr1 = vlib_buffer_get_current (b1);
-	      clib_memcpy_fast (hdr1, encap_hdr1, (word) encap_hdr_len1);
 
 	      /* Manipulate MD2 */
 	      if (PREDICT_FALSE (nsh_entry1->nsh_base.md_type == 2))
@@ -641,6 +700,11 @@ nsh_input_map (vlib_main_t * vm,
 	    {
 	      nsp_nsi0 = hdr0->nsp_nsi;
 	      header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
+	      if (PREDICT_FALSE (!nsh_header_len_ok (vm, b0, header_len0)))
+		{
+		  error0 = NSH_NODE_ERROR_BAD_LEN;
+		  goto trace00;
+		}
 	      ttl0 = (hdr0->ver_o_c & NSH_TTL_H4_MASK) << 2 |
 		(hdr0->length & NSH_TTL_L2_MASK) >> 6;
 	      ttl0 = ttl0 - 1;
@@ -775,9 +839,13 @@ nsh_input_map (vlib_main_t * vm,
 	      /* After processing, md2's length may be varied */
 	      encap_hdr_len0 = nsh_entry0->rewrite_size;
 	      /* Push new NSH header */
-	      vlib_buffer_advance (b0, -(word) encap_hdr_len0);
+	      if (PREDICT_FALSE (!nsh_buffer_push_header (b0, encap_hdr0, encap_hdr_len0)))
+		{
+		  error0 = NSH_NODE_ERROR_NO_PUSH_ROOM;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace00;
+		}
 	      hdr0 = vlib_buffer_get_current (b0);
-	      clib_memcpy_fast (hdr0, encap_hdr0, (word) encap_hdr_len0);
 
 	      goto trace00;
 	    }
@@ -787,9 +855,13 @@ nsh_input_map (vlib_main_t * vm,
 	      /* After processing, md2's length may be varied */
 	      encap_hdr_len0 = nsh_entry0->rewrite_size;
 	      /* Push new NSH header */
-	      vlib_buffer_advance (b0, -(word) encap_hdr_len0);
+	      if (PREDICT_FALSE (!nsh_buffer_push_header (b0, encap_hdr0, encap_hdr_len0)))
+		{
+		  error0 = NSH_NODE_ERROR_NO_PUSH_ROOM;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace00;
+		}
 	      hdr0 = vlib_buffer_get_current (b0);
-	      clib_memcpy_fast (hdr0, encap_hdr0, (word) encap_hdr_len0);
 	      /* Manipulate MD2 */
 	      if (PREDICT_FALSE (nsh_entry0->nsh_base.md_type == 2))
 		{
@@ -893,6 +965,8 @@ static char *nsh_node_error_strings[] = {
 #define _(sym,string) string,
   foreach_nsh_node_error
 #undef _
+  "nsh header length does not fit the packet",
+  "no room to push the nsh header",
 };
 
 
