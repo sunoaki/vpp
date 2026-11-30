@@ -593,6 +593,11 @@ class StatsEntry:
 class StatsRingBuffer:
     """Ring buffer for high-performance data streaming"""
 
+    # Poll loops start at the first interval and double it up to the ceiling,
+    # so an idle wait costs a handful of wakeups instead of one per microsecond.
+    poll_min_interval = 0.00005
+    poll_max_interval = 0.001
+
     def __init__(self, stats, ptr):
         self.stats = stats
         self.ring_buffer_ptr = ptr
@@ -603,6 +608,10 @@ class StatsRingBuffer:
         # Note: Since writer doesn't track reader state, we initialize local_tails to 0
         self.local_tails = [0] * self.config["n_threads"]
         self.last_sequences = [None] * self.config["n_threads"]
+
+    def _next_poll_interval(self, interval):
+        """Grow the poll interval towards the ceiling, doubling from the floor."""
+        return min(interval * 2, self.poll_max_interval)
 
     def _get_config(self):
         """Get ring buffer configuration from shared memory"""
@@ -967,28 +976,36 @@ class StatsRingBuffer:
 
     def poll_for_data(self, thread_index=0, timeout=None, callback=None):
         """Poll for new data in ring buffer"""
-        start_time = time.time()
+        deadline = time.time() + timeout if timeout else None
+        interval = self.poll_min_interval
 
         while True:
             data = self.consume_data(thread_index)
             if data:
-                if callback:
-                    for entry_data in data:
-                        try:
-                            callback(entry_data)
-                        except Exception as e:
-                            print(f"Callback error: {e}")
-                else:
+                if not callback:
                     return data
+                for entry_data in data:
+                    try:
+                        callback(entry_data)
+                    except Exception as e:
+                        print(f"Callback error: {e}")
+                interval = self.poll_min_interval
 
-            if timeout and (time.time() - start_time) > timeout:
-                return []
-            time.sleep(0.000001)  # 1μs polling interval
+            if deadline is not None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return []
+                # Never sleep past the deadline; the last wakeup lands on it.
+                interval = min(interval, remaining)
+            time.sleep(interval)
+            interval = self._next_poll_interval(interval)
 
     async def poll_for_data_async(self, thread_index=0, timeout=None, callback=None):
         """Async version of poll_for_data"""
 
-        start_time = asyncio.get_event_loop().time()
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout if timeout else None
+        interval = self.poll_min_interval
 
         while True:
             metadata = self._get_thread_metadata(thread_index)
@@ -1009,14 +1026,19 @@ class StatsRingBuffer:
                 if callback:
                     for entry_data in data:
                         await callback(entry_data)
+                    interval = self.poll_min_interval
                 else:
                     return data
 
-            if timeout and (asyncio.get_event_loop().time() - start_time) > timeout:
-                return []
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return []
+                interval = min(interval, remaining)
 
-            # Yield control to asyncio
-            await asyncio.sleep(0.000001)  # 1μs polling interval
+            # Yield control to asyncio for a growing interval
+            await asyncio.sleep(interval)
+            interval = self._next_poll_interval(interval)
 
     def get_config(self):
         """Get ring buffer configuration"""
