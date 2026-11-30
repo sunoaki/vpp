@@ -15,6 +15,7 @@ typedef struct
 
 __clib_export format_function_t format_icmp6_input_trace;
 __clib_export void icmp6_register_type (vlib_main_t *vm, icmp6_type_t type, u32 node_index);
+__clib_export void icmp6_unregister_type (icmp6_type_t type);
 __clib_export void icmp6_error_set_vnet_buffer (vlib_buffer_t *b, u8 type, u8 code, u32 data);
 
 __clib_export extern vlib_node_registration_t ip6_icmp_input_node;
