@@ -288,7 +288,7 @@ ipsec_policy_is_equal (ipsec_policy_t *p1, ipsec_policy_t *p2)
 	return (0);
       if (p1->raddr.stop.ip6.as_u64[0] != p2->raddr.stop.ip6.as_u64[0])
 	return (0);
-      if (p1->laddr.stop.ip6.as_u64[1] != p2->laddr.stop.ip6.as_u64[1])
+      if (p1->raddr.stop.ip6.as_u64[1] != p2->raddr.stop.ip6.as_u64[1])
 	return (0);
     }
   else
