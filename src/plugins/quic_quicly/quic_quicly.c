@@ -87,6 +87,16 @@ quic_quicly_connection_delete (quic_ctx_t *ctx)
   quic_disconnect_transport (ctx, qm->app_index);
   quicly_free (ctx->conn);
   ctx->conn = NULL;
+
+  /* The handshake data is gone with the quicly connection, so nothing can read
+   * the peer certificate any more. Releasing it here covers every close path,
+   * including the ones where the app never confirms the close. */
+  if (ctx->peer_cert)
+    {
+      X509_free ((X509 *) ctx->peer_cert);
+      ctx->peer_cert = 0;
+    }
+
   if (ctx->c_s_index != QUIC_SESSION_INVALID && !(ctx->flags & QUIC_F_NO_APP_SESSION))
     session_transport_delete_notify (&ctx->connection);
 }
@@ -1158,15 +1168,6 @@ quic_quicly_on_app_closed (u32 ctx_index, clib_thread_index_t thread_index)
       ctx->flags |= QUIC_F_APP_CLOSED_TX;
       quic_quicly_stream_shutdown_tx (ctx, stream_session);
       return;
-    }
-  else
-    {
-      /* Cleaning up now to avoid ossl dependency in quic.c */
-      if (ctx->peer_cert)
-	{
-	  X509_free ((X509 *) ctx->peer_cert);
-	  ctx->peer_cert = 0;
-	}
     }
 
   switch (ctx->conn_state)
