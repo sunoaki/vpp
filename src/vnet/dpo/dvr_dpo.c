@@ -22,8 +22,12 @@ static dvr_dpo_t *
 dvr_dpo_alloc (void)
 {
     dvr_dpo_t *dd;
+    vlib_main_t *vm;
+    u8 did_barrier_sync;
 
+    dpo_pool_barrier_sync (vm, dvr_dpo_pool, did_barrier_sync);
     pool_get(dvr_dpo_pool, dd);
+    dpo_pool_barrier_release (vm, did_barrier_sync);
 
     return (dd);
 }
