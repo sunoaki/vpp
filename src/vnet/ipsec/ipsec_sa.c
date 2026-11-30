@@ -1053,16 +1053,9 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
   return (0);
 
 fail:
-  if (sa->ctx)
-    vnet_crypto_ctx_destroy (vm, sa->ctx);
-  clib_mem_free (irt);
-  clib_mem_free (ort);
-  im->inb_sa_runtimes[sa_index] = 0;
-  im->outb_sa_runtimes[sa_index] = 0;
-  fib_node_unlock (&sa->node);
-  tunnel_unresolve (&sa->tunnel);
   hash_unset (im->sa_index_by_sa_id, sa->id);
-  pool_put (im->sa_pool, sa);
+  tunnel_unresolve (&sa->tunnel);
+  fib_node_unlock (&sa->node);
   return rv;
 }
 
