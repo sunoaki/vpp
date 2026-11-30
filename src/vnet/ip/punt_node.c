@@ -289,7 +289,7 @@ punt_socket_inline2 (vlib_main_t *vm, vlib_node_runtime_t *node,
 	   * Find registerered client
 	   * If no registered client, drop packet and count
 	   */
-	  c = punt_client_l4_get (af, port);
+	  c = punt_client_l4_get (af, protocol, port);
 	}
       else if (PUNT_TYPE_IP_PROTO == pt)
 	{
