@@ -133,17 +133,19 @@ if [ ${line_count} -gt 0 ] ; then
     exit 1
 fi
 
-added_files=$(git diff ${GIT_DIFF_ARGS} --diff-filter=A --name-only -- \
+# A renamed-and-edited file is classified R, not A, but its new path still
+# needs the header, so --name-only must cover both filters.
+new_files=$(git diff ${GIT_DIFF_ARGS} --diff-filter=AR --name-only -- \
     ${GIT_DIFF_EXCLUDE_LIST[@]} \
     '*.c' '*.h' '*.cmake' '*.py' 'CMakeLists.txt')
 
-if [ -n "${added_files}" ] ; then
-    for f in ${added_files} ; do
+if [ -n "${new_files}" ] ; then
+    for f in ${new_files} ; do
 	if ! grep -q "SPDX-License-Identifier:" "${f}" ; then
 	    echo
 	    echo "*******************************************************************"
 	    echo "* CHECKSTYLE FAILED"
-	    echo "* Missing 'SPDX-License-Identifier:' in new file: ${f}"
+	    echo "* Missing 'SPDX-License-Identifier:' in new or renamed file: ${f}"
 	    echo "*******************************************************************"
 	    rm ${in}
 	    exit 1
