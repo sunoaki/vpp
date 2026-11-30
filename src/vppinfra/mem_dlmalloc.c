@@ -335,7 +335,7 @@ clib_mem_create_heap (void *base, uword size, int is_locked, char *fmt, ...)
 __clib_export void
 clib_mem_destroy_heap (clib_mem_heap_t * h)
 {
-  if (h->mspace == clib_mem_trace_get_current_heap ())
+  if (h == clib_mem_trace_get_current_heap ())
     clib_mem_trace_heap (h, 0);
 
   for (u32 i = 0; i < vec_len (clib_mem_main.heaps); i++)
