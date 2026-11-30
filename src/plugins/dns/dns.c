@@ -1453,11 +1453,18 @@ vl_api_dns_resolve_name_t_handler (vl_api_dns_resolve_name_t * mp)
     return;
 
   REPLY_MACRO2 (VL_API_DNS_RESOLVE_NAME_REPLY, ({
-		  ip_address_copy_addr (rmp->ip4_address, &rn.address);
+		  rmp->ip4_set = 0;
+		  rmp->ip6_set = 0;
 		  if (ip_addr_version (&rn.address) == AF_IP4)
-		    rmp->ip4_set = 1;
+		    {
+		      rmp->ip4_set = 1;
+		      ip_address_copy_addr (rmp->ip4_address, &rn.address);
+		    }
 		  else
-		    rmp->ip6_set = 1;
+		    {
+		      rmp->ip6_set = 1;
+		      ip_address_copy_addr (rmp->ip6_address, &rn.address);
+		    }
 		}));
 }
 
