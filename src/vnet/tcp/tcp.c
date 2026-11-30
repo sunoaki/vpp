@@ -14,6 +14,7 @@
 #include <vnet/session/session.h>
 #include <vnet/fib/fib.h>
 #include <vnet/dpo/load_balance.h>
+#include <vnet/dpo/load_balance_map.h>
 #include <math.h>
 
 #include <vlib/stats/stats.h>
@@ -575,6 +576,12 @@ tcp_connection_select_lb_bucket (tcp_connection_t * tc, const dpo_id_t * dpo,
   int hash;
 
   lb = load_balance_get (dpo->dpoi_index);
+  if (PREDICT_FALSE (lb->lb_n_buckets <= 1))
+    {
+      dpo_copy (result, load_balance_get_bucket_i (lb, 0));
+      return;
+    }
+
   if (tc->c_is_ip4)
     {
       ip4_tcp_hdr_t hdr;
@@ -599,7 +606,7 @@ tcp_connection_select_lb_bucket (tcp_connection_t * tc, const dpo_id_t * dpo,
       hdr.tcp.dst_port = tc->c_rmt_port;
       hash = ip6_compute_flow_hash (&hdr.ip, lb->lb_hash_config);
     }
-  choice = load_balance_get_bucket_i (lb, hash & lb->lb_n_buckets_minus_1);
+  choice = load_balance_get_fwd_bucket (lb, hash & lb->lb_n_buckets_minus_1);
   dpo_copy (result, choice);
 }
 
