@@ -1818,6 +1818,15 @@ ip6_mtu_check (vlib_buffer_t * b, u16 packet_bytes,
 	  *next = IP6_REWRITE_NEXT_ICMP_ERROR;
 	}
     }
+  else if (adj_packet_bytes < 1280 && packet_bytes > adj_packet_bytes)
+    {
+      /*
+       * The mtu field of a packet too big message may not be below 1280,
+       * so an mtu that small is reported by dropping the packet.
+       */
+      *error = IP6_ERROR_MTU_EXCEEDED;
+      *next = IP6_REWRITE_NEXT_DROP;
+    }
 }
 
 always_inline uword
