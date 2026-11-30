@@ -52,6 +52,22 @@ STATIC_ASSERT (offsetof (nsh_md2_ioam_trace_option_t, length) ==
 		 offsetof (nsh_tlv_header_t, length),
 	       "trace option must start with the NSH TLV header");
 
+/* Trace-type bits the data list handler stores a 4-byte word for. */
+#define NSH_MD2_IOAM_TRACE_WRITTEN_BITS                                                            \
+  (BIT_TTL_NODEID | BIT_ING_INTERFACE | BIT_TIMESTAMP | BIT_APPDATA)
+
+/* Bytes one element occupies: one 4-byte word per written bit. This is the
+ * single size used to lay out, declare and bound an element. It cannot be
+ * fetch_trace_data_size (): for 0x19 that returns the 8 bytes of
+ * ioam_trace_ts_t, while the handler stores a word each for the TTL/node-id,
+ * timestamp and app-data bits, 12 bytes in all.
+ */
+always_inline u32
+nsh_md2_ioam_trace_data_size (u16 trace_type)
+{
+  return 4 * count_set_bits (trace_type & NSH_MD2_IOAM_TRACE_WRITTEN_BITS);
+}
+
 #define foreach_nsh_md2_ioam_trace_stats				\
   _(SUCCESS, "Pkts updated with TRACE records")					\
   _(FAILED, "Errors in TRACE due to lack of TRACE records")
@@ -156,7 +172,7 @@ int
 nsh_md2_ioam_trace_rewrite_handler (u8 * rewrite_string, u8 * rewrite_size)
 {
   nsh_md2_ioam_trace_option_t *trace_option = NULL;
-  u8 trace_data_size = 0;
+  u32 trace_data_size = 0;
   u8 trace_option_elts = 0;
   trace_profile *profile = NULL;
 
@@ -171,7 +187,7 @@ nsh_md2_ioam_trace_rewrite_handler (u8 * rewrite_string, u8 * rewrite_size)
     return -1;
 
   trace_option_elts = profile->num_elts;
-  trace_data_size = fetch_trace_data_size (profile->trace_type);
+  trace_data_size = nsh_md2_ioam_trace_data_size (profile->trace_type);
 
   trace_option = (nsh_md2_ioam_trace_option_t *) rewrite_string;
   trace_option->class = clib_host_to_net_u16 (0x9);
@@ -203,7 +219,7 @@ nsh_md2_ioam_trace_data_list_handler (vlib_buffer_t * b,
   nsh_md2_ioam_main_t *hm = &nsh_md2_ioam_main;
   nsh_main_t *gm = &nsh_main;
   u16 ioam_trace_type = 0;
-  u8 trace_data_size = 0;
+  u32 trace_data_size = 0;
 
   profile = nsh_trace_profile_find ();
 
@@ -214,7 +230,7 @@ nsh_md2_ioam_trace_data_list_handler (vlib_buffer_t * b,
 
 
   ioam_trace_type = profile->trace_type & TRACE_TYPE_MASK;
-  trace_data_size = fetch_trace_data_size (ioam_trace_type);
+  trace_data_size = nsh_md2_ioam_trace_data_size (ioam_trace_type);
   time_u64.as_u64 = 0;
 
   /* data_list_elts_left, ioam_trace_type and reserve all sit inside the option
@@ -229,14 +245,14 @@ nsh_md2_ioam_trace_data_list_handler (vlib_buffer_t * b,
 
   if (PREDICT_TRUE (trace->data_list_elts_left))
     {
-      /* The element this node is about to fill starts at elts[] index
-       * data_list_elts_left - 1, so its last byte lies at this offset from
-       * the start of the option. Both data_list_elts_left and length come
-       * from the packet, so the option has to be proven long enough before
-       * anything is written.
+      /* The element this node is about to fill is elts[] index
+       * data_list_elts_left - 1 and occupies trace_data_size bytes. Both
+       * data_list_elts_left and length come from the packet, so the option has
+       * to be proven long enough before anything is written.
        */
       if (PREDICT_FALSE (NSH_MD2_IOAM_TRACE_ELTS_OFFSET +
-			   (u32) trace->data_list_elts_left * trace_data_size >
+			   ((u32) trace->data_list_elts_left - 1) * trace_data_size +
+			   trace_data_size >
 			 trace->length))
 	{
 	  nsh_md2_ioam_trace_stats_increment_counter (NSH_MD2_IOAM_TRACE_FAILED, 1);
@@ -244,8 +260,7 @@ nsh_md2_ioam_trace_data_list_handler (vlib_buffer_t * b,
 	}
 
       trace->data_list_elts_left--;
-      /* fetch_trace_data_size returns in bytes. Convert it to 4-bytes
-       * to skip to this node's location.
+      /* Convert the byte stride to 4-byte words to reach this node's element.
        */
       elt_index = trace->data_list_elts_left * trace_data_size / 4;
       elt = &trace->elts[elt_index];
@@ -303,20 +318,20 @@ u8 *
 nsh_md2_ioam_trace_data_list_trace_handler (u8 * s, nsh_tlv_header_t * opt)
 {
   nsh_md2_ioam_trace_option_t *trace;
-  u8 trace_data_size_in_words = 0;
+  u32 trace_data_size_in_words = 0;
   u32 *elt;
   int elt_index = 0;
   u16 ioam_trace_type = 0;
 
   trace = (nsh_md2_ioam_trace_option_t *) ((u8 *) opt);
   ioam_trace_type = clib_net_to_host_u16 (trace->ioam_trace_type);
-  trace_data_size_in_words = fetch_trace_data_size (ioam_trace_type) / 4;
+  trace_data_size_in_words = nsh_md2_ioam_trace_data_size (ioam_trace_type) / 4;
   elt = &trace->elts[0];
   s =
     format (s, "  Trace Type 0x%x , %d elts left\n", ioam_trace_type,
 	    trace->data_list_elts_left);
-  while ((u8 *) elt < ((u8 *) (&trace->elts[0]) + trace->length - 4
-		       /* -2 accounts for ioam_trace_type,elts_left */ ))
+  while (trace_data_size_in_words && (u8 *) elt < ((u8 *) (&trace->elts[0]) + trace->length - 4
+						   /* -2 accounts for ioam_trace_type,elts_left */))
     {
       s = format (s, "    [%d] %U\n", elt_index,
 		  format_ioam_data_list_element, elt, &ioam_trace_type);
@@ -419,7 +434,7 @@ static int
 nsh_md2_ioam_trace_get_sizeof_handler (u32 * result)
 {
   u16 size = 0;
-  u8 trace_data_size = 0;
+  u32 trace_data_size = 0;
   trace_profile *profile = NULL;
 
   *result = 0;
@@ -431,11 +446,14 @@ nsh_md2_ioam_trace_get_sizeof_handler (u32 * result)
       return (-1);
     }
 
-  trace_data_size = fetch_trace_data_size (profile->trace_type);
+  trace_data_size = nsh_md2_ioam_trace_data_size (profile->trace_type);
   if (PREDICT_FALSE (trace_data_size == 0))
     return VNET_API_ERROR_INVALID_VALUE;
 
-  if (PREDICT_FALSE (profile->num_elts * trace_data_size > 254))
+  /* The TLV length field is a u8 and counts the payload, which holds the four
+   * fixed bytes of the option plus one trace_data_size element per num_elts.
+   */
+  if (PREDICT_FALSE (profile->num_elts * trace_data_size + 4 > 255))
     return VNET_API_ERROR_INVALID_VALUE;
 
   size +=
