@@ -442,22 +442,29 @@ vlib_buffer_chain_append_data_with_alloc (vlib_main_t * vm,
 					  u16 data_len)
 {
   vlib_buffer_t *l = *last;
-  u32 n_buffer_bytes = vlib_buffer_get_default_data_size (vm);
   u16 copied = 0;
-  ASSERT (n_buffer_bytes >= l->current_length + l->current_data);
   while (data_len)
     {
-      u16 max = n_buffer_bytes - l->current_length - l->current_data;
-      if (max == 0)
+      i64 room_left;
+      u16 len;
+
+      if (PREDICT_FALSE (!vlib_buffer_chain_extent_ok (vm, l)))
+	{
+	  vlib_buffer_chain_report_bad_extent (vm, l);
+	  return copied;
+	}
+
+      room_left = vlib_buffer_chain_room_left (vm, l);
+      if (room_left == 0)
 	{
 	  if (1 != vlib_buffer_alloc_from_pool (vm, &l->next_buffer, 1,
 						first->buffer_pool_index))
 	    return copied;
 	  *last = l = vlib_buffer_chain_buffer (vm, l, l->next_buffer);
-	  max = n_buffer_bytes - l->current_length - l->current_data;
+	  continue;
 	}
 
-      u16 len = (data_len > max) ? max : data_len;
+      len = (data_len > room_left) ? (u16) room_left : data_len;
       clib_memcpy_fast (vlib_buffer_get_current (l) + l->current_length,
 			data + copied, len);
       vlib_buffer_chain_increase_length (first, l, len);
