@@ -11,6 +11,40 @@
 #include <vnet/crypto/crypto.h>
 #include <vnet/crypto/engine.h>
 
+VLIB_REGISTER_LOG_CLASS (openssl_log, static) = {
+  .class_name = "crypto",
+  .subclass_name = "openssl",
+};
+
+#define OPENSSL_CHAINED_SCRATCH_SZ (VLIB_BUFFER_DEFAULT_DATA_SIZE * 5)
+
+/* Chained handlers stage output in a fixed-size stack buffer and address it as
+ * out_buf + offset, where offset accumulates one EVP_*Update result per chunk.
+ * With padding disabled EVP writes exactly the input back out, so the bytes
+ * touched are bounded by the sum of chunk lengths; reject any op above the
+ * buffer capacity before the first write instead of overflowing it. */
+static_always_inline int
+openssl_chained_op_fits (vnet_crypto_op_t *op, vnet_crypto_op_chunk_t *chunks, u32 capacity)
+{
+  vnet_crypto_op_chunk_t *chp = chunks + op->chunk_index;
+  u32 total_len = 0;
+  u16 j;
+
+  for (j = 0; j < op->n_chunks; j++)
+    {
+      total_len += chp[j].len;
+      if (total_len > capacity)
+	{
+	  vlib_log_err (openssl_log.class,
+			"chained op of %u chunks totalling over %u bytes exceeds the "
+			"%u-byte scratch buffer, dropping",
+			(u32) op->n_chunks, total_len, capacity);
+	  return 0;
+	}
+    }
+  return 1;
+}
+
 typedef struct
 {
   EVP_CIPHER_CTX *evp_cipher_enc_ctx;
@@ -263,8 +297,8 @@ openssl_ops_enc_cbc_hmac_chained (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_
   EVP_CIPHER_CTX *enc_ctx;
   HMAC_CTX *hmac_ctx;
   vnet_crypto_op_chunk_t *chp;
-  u32 i, j, curr_len = 0;
-  u8 out_buf[VLIB_BUFFER_DEFAULT_DATA_SIZE * 5];
+  u32 i, j, curr_len = 0, n_fail = 0;
+  u8 out_buf[OPENSSL_CHAINED_SCRATCH_SZ];
   u8 buffer[64];
 
   for (i = 0; i < n_ops; i++)
@@ -273,6 +307,13 @@ openssl_ops_enc_cbc_hmac_chained (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_
       u32 len = auth_len ? auth_len : op->auth_len;
       int out_len = 0;
       unsigned int hmac_out_len = 0;
+
+      if (!openssl_chained_op_fits (op, chunks, sizeof (out_buf)))
+	{
+	  op->status = VNET_CRYPTO_OP_STATUS_FAIL_ENGINE_ERR;
+	  n_fail++;
+	  continue;
+	}
 
       openssl_combined_key_data_t *kd =
 	(openssl_combined_key_data_t *) vnet_crypto_get_chained_key_data_for_thread (op->ctx,
@@ -314,7 +355,7 @@ openssl_ops_enc_cbc_hmac_chained (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_
       clib_memcpy_fast (op->auth, buffer, len);
       op->status = VNET_CRYPTO_OP_STATUS_COMPLETED;
     }
-  return n_ops;
+  return n_ops - n_fail;
 }
 
 static_always_inline u32
@@ -325,7 +366,7 @@ openssl_ops_hmac_dec_cbc_chained (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_
   EVP_CIPHER_CTX *dec_ctx;
   vnet_crypto_op_chunk_t *chp;
   u32 i, j, curr_len = 0, n_fail = 0;
-  u8 out_buf[VLIB_BUFFER_DEFAULT_DATA_SIZE * 5];
+  u8 out_buf[OPENSSL_CHAINED_SCRATCH_SZ];
   u8 buffer[64];
 
   for (i = 0; i < n_ops; i++)
@@ -334,6 +375,13 @@ openssl_ops_hmac_dec_cbc_chained (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_
       u32 len = auth_len ? auth_len : op->auth_len;
       int out_len = 0;
       unsigned int hmac_out_len = 0;
+
+      if (!openssl_chained_op_fits (op, chunks, sizeof (out_buf)))
+	{
+	  op->status = VNET_CRYPTO_OP_STATUS_FAIL_ENGINE_ERR;
+	  n_fail++;
+	  continue;
+	}
 
       openssl_combined_key_data_t *kd =
 	(openssl_combined_key_data_t *) vnet_crypto_get_chained_key_data_for_thread (op->ctx,
@@ -389,8 +437,8 @@ openssl_ops_enc_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 {
   EVP_CIPHER_CTX *ctx;
   vnet_crypto_op_chunk_t *chp;
-  u32 i, j, curr_len = 0;
-  u8 out_buf[VLIB_BUFFER_DEFAULT_DATA_SIZE * 5];
+  u32 i, j, curr_len = 0, n_fail = 0;
+  u8 out_buf[OPENSSL_CHAINED_SCRATCH_SZ];
 
   for (i = 0; i < n_ops; i++)
     {
@@ -403,6 +451,14 @@ openssl_ops_enc_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 										    thread_index);
       int out_len = 0;
 
+      if ((op->flags & VNET_CRYPTO_OP_FLAG_CHAINED_BUFFERS) &&
+	  !openssl_chained_op_fits (op, chunks, sizeof (out_buf)))
+	{
+	  op->status = VNET_CRYPTO_OP_STATUS_FAIL_ENGINE_ERR;
+	  n_fail++;
+	  continue;
+	}
+
       ctx = kd->evp_cipher_enc_ctx;
       EVP_EncryptInit_ex (ctx, NULL, NULL, NULL, op->iv);
 
@@ -412,8 +468,7 @@ openssl_ops_enc_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 	  u32 offset = 0;
 	  for (j = 0; j < op->n_chunks; j++)
 	    {
-	      EVP_EncryptUpdate (ctx, out_buf + offset, &out_len, chp->src,
-				 chp->len);
+	      EVP_EncryptUpdate (ctx, out_buf + offset, &out_len, chp->src, chp->len);
 	      curr_len = chp->len;
 	      offset += out_len;
 	      chp += 1;
@@ -438,7 +493,7 @@ openssl_ops_enc_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 	}
       op->status = VNET_CRYPTO_OP_STATUS_COMPLETED;
     }
-  return n_ops;
+  return n_ops - n_fail;
 }
 
 static_always_inline u32
@@ -447,8 +502,8 @@ openssl_ops_dec_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 {
   EVP_CIPHER_CTX *ctx;
   vnet_crypto_op_chunk_t *chp;
-  u32 i, j, curr_len = 0;
-  u8 out_buf[VLIB_BUFFER_DEFAULT_DATA_SIZE * 5];
+  u32 i, j, curr_len = 0, n_fail = 0;
+  u8 out_buf[OPENSSL_CHAINED_SCRATCH_SZ];
 
   for (i = 0; i < n_ops; i++)
     {
@@ -461,6 +516,14 @@ openssl_ops_dec_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 										    thread_index);
       int out_len = 0;
 
+      if ((op->flags & VNET_CRYPTO_OP_FLAG_CHAINED_BUFFERS) &&
+	  !openssl_chained_op_fits (op, chunks, sizeof (out_buf)))
+	{
+	  op->status = VNET_CRYPTO_OP_STATUS_FAIL_ENGINE_ERR;
+	  n_fail++;
+	  continue;
+	}
+
       ctx = kd->evp_cipher_dec_ctx;
       EVP_DecryptInit_ex (ctx, NULL, NULL, NULL, op->iv);
 
@@ -470,8 +533,7 @@ openssl_ops_dec_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 	  u32 offset = 0;
 	  for (j = 0; j < op->n_chunks; j++)
 	    {
-	      EVP_DecryptUpdate (ctx, out_buf + offset, &out_len, chp->src,
-				 chp->len);
+	      EVP_DecryptUpdate (ctx, out_buf + offset, &out_len, chp->src, chp->len);
 	      curr_len = chp->len;
 	      offset += out_len;
 	      chp += 1;
@@ -496,7 +558,7 @@ openssl_ops_dec_cbc (vnet_crypto_op_t *ops[], vnet_crypto_op_chunk_t *chunks, u3
 	}
       op->status = VNET_CRYPTO_OP_STATUS_COMPLETED;
     }
-  return n_ops;
+  return n_ops - n_fail;
 }
 
 static_always_inline u32
