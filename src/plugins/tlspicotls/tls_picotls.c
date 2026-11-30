@@ -768,6 +768,13 @@ picotls_ctx_init_server (tls_ctx_t * ctx)
   u32 ptls_lctx_idx = ctx->tls_ssl_ctx;
   picotls_listen_ctx_t *ptls_lctx;
 
+  /* The accept path builds this connection context by copying the listener
+   * context, so alpn_list is borrowed from the listener. Dropping the borrowed
+   * pointer leaves the listener as the only owner: it builds the list when it
+   * starts listening and frees it once when it stops. picotls does not
+   * negotiate ALPN, so the connection never reads the list either. */
+  ctx->alpn_list = NULL;
+
   ptls_lctx = picotls_lctx_get (ptls_lctx_idx);
   ptls_ctx->tls = ptls_new (ptls_lctx->ptls_ctx, 1);
   if (ptls_ctx->tls == NULL)
