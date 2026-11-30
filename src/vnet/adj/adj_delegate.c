@@ -132,13 +132,22 @@ void
 adj_delegate_adj_deleted (ip_adjacency_t *adj)
 {
     adj_delegate_t *aed;
+    i32 ii;
 
-    vec_foreach(aed, adj->ia_delegates)
+    /*
+     * a callback may remove the delegate it is handed, and adj_delegate_remove()
+     * vec_del1()s that entry by moving the last delegate into the freed slot.
+     * walking backwards keeps the moved-in delegate one already visited, so
+     * every callback still runs exactly once
+     */
+    vec_foreach_index_backwards(ii, adj->ia_delegates)
     {
-        if (ad_vfts[aed->ad_type].adv_adj_deleted)
-        {
-            ad_vfts[aed->ad_type].adv_adj_deleted(aed);
-        }
+	aed = &adj->ia_delegates[ii];
+
+	if (ad_vfts[aed->ad_type].adv_adj_deleted)
+	{
+	    ad_vfts[aed->ad_type].adv_adj_deleted(aed);
+	}
     }
 
     vec_reset_length(adj->ia_delegates);
