@@ -1301,11 +1301,9 @@ nsh_load_balance (vlib_main_t * vm,
 
           /* SPI + SI are the second word of the NSH header */
           nsh0 = vlib_buffer_get_current (b0);
-          vnet_buffer(b0)->ip.flow_hash = nsh0[1] % lb0->lb_n_buckets;
+          vnet_buffer(b0)->ip.flow_hash = nsh0[1] & lb0->lb_n_buckets_minus_1;
 
-          dpo0 = load_balance_get_bucket_i(lb0,
-                                           vnet_buffer(b0)->ip.flow_hash &
-                                           (lb0->lb_n_buckets_minus_1));
+          dpo0 = load_balance_get_bucket_i(lb0, vnet_buffer(b0)->ip.flow_hash);
 
           next0 = dpo0->dpoi_next_node;
           vnet_buffer (b0)->ip.adj_index[VLIB_TX] = dpo0->dpoi_index;
