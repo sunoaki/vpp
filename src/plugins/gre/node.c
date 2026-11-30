@@ -60,26 +60,29 @@ typedef struct
 
 /* Length check on the GRE header. On success, *gre_hdr_length receives the
    size of the fixed header plus the key when the key bit is set. Returns 0
-   when the packet does not carry that many bytes past the IP header. */
+   when the packet does not carry that many bytes past the IP header, and
+   leaves *gre_hdr_length untouched in that case. */
 always_inline u8
 gre_input_header_length (vlib_main_t *vm, vlib_buffer_t *b, int is_ipv6, u16 *gre_hdr_length)
 {
   u16 fixed = is_ipv6 ? sizeof (ip6_header_t) : sizeof (ip4_header_t);
   uword len = vlib_buffer_length_in_chain (vm, b);
   const gre_header_t *gre;
+  u16 gre_hdr_length_value;
 
   if (PREDICT_FALSE (len < fixed + sizeof (*gre)))
     return 0;
 
   gre = (const gre_header_t *) ((u8 *) vlib_buffer_get_current (b) + fixed);
-  *gre_hdr_length = sizeof (*gre);
+  gre_hdr_length_value = sizeof (*gre);
   if (gre->flags_and_version & clib_host_to_net_u16 (GRE_FLAGS_KEY))
     {
       if (PREDICT_FALSE (len - fixed < sizeof (*gre) + sizeof (gre_key_t)))
 	return 0;
-      *gre_hdr_length += sizeof (gre_key_t);
+      gre_hdr_length_value += sizeof (gre_key_t);
     }
 
+  *gre_hdr_length = gre_hdr_length_value;
   return 1;
 }
 
@@ -135,6 +138,112 @@ gre_tunnel_get (const gre_main_t *gm, vlib_node_runtime_t *node,
     }
 }
 
+/* Values of the previous packet that gre_input_packet can reuse when the next
+   packet needs the same protocol next index and the same tunnel. */
+typedef struct
+{
+  gre_tunnel_key_t key;
+  u32 next_index;
+  u32 tun_sw_if_index;
+  u16 protocol;
+} gre_input_cache_t;
+
+/* Handle one packet whose GRE header has already been measured: advance past
+   the outer IP header and the GRE header, look up the protocol and the tunnel,
+   then set the next index, the rx interface and the counters, and trace the
+   packet when it is traced. *cache carries the values of the previous packet
+   so that the lookups are skipped when they still match. */
+always_inline void
+gre_input_packet (vlib_main_t *vm, vlib_node_runtime_t *node, gre_main_t *gm, vlib_buffer_t *b,
+		  u16 *next, u16 gre_hdr_size, int is_ipv6, gre_input_cache_t *cache)
+{
+  const ip6_header_t *ip6 = NULL;
+  const ip4_header_t *ip4 = NULL;
+  const gre_header_t *gre;
+  gre_tunnel_key_t key;
+  gre_key_t gre_key = 0;
+  u32 nidx, len;
+  next_info_t ni;
+  u16 version;
+  u8 matched;
+  u32 tun_sw_if_index;
+
+  /* ip4/ip6_local hands us the ip header, not the gre header */
+  if (is_ipv6)
+    {
+      ip6 = vlib_buffer_get_current (b);
+      gre = (void *) (ip6 + 1);
+      vlib_buffer_advance (b, sizeof (*ip6) + gre_hdr_size);
+    }
+  else
+    {
+      ip4 = vlib_buffer_get_current (b);
+      gre = (void *) (ip4 + 1);
+      vlib_buffer_advance (b, sizeof (*ip4) + gre_hdr_size);
+    }
+
+  /* GRE key processing here */
+  if (gre->flags_and_version & clib_host_to_net_u16 (GRE_FLAGS_KEY))
+    {
+      gre_header_with_key_t *grek = (gre_header_with_key_t *) gre;
+      gre_key = clib_net_to_host_u32 (grek->key);
+    }
+
+  if (PREDICT_TRUE (cache->protocol == gre->protocol))
+    {
+      nidx = cache->next_index;
+    }
+  else
+    {
+      cache->next_index = nidx = sparse_vec_index (gm->next_by_protocol, gre->protocol);
+      cache->protocol = gre->protocol;
+    }
+
+  ni = vec_elt (gm->next_by_protocol, nidx);
+  *next = ni.next_index;
+
+  b->error = nidx == SPARSE_VEC_INVALID_INDEX ? node->errors[GRE_ERROR_UNKNOWN_PROTOCOL] :
+						node->errors[GRE_ERROR_NONE];
+
+  version = clib_net_to_host_u16 (gre->flags_and_version) & GRE_VERSION_MASK;
+  b->error = version ? node->errors[GRE_ERROR_UNSUPPORTED_VERSION] : b->error;
+  *next = version ? GRE_INPUT_NEXT_DROP : *next;
+
+  len = vlib_buffer_length_in_chain (vm, b);
+
+  /* always search for P2P types in the DP */
+  if (is_ipv6)
+    {
+      gre_mk_key6 (&ip6->dst_address, &ip6->src_address, vnet_buffer (b)->ip.fib_index,
+		   ni.tunnel_type, TUNNEL_MODE_P2P, 0, gre_key, &key.gtk_v6);
+      matched = gre_match_key6 (&cache->key.gtk_v6, &key.gtk_v6);
+    }
+  else
+    {
+      gre_mk_key4 (ip4->dst_address, ip4->src_address, vnet_buffer (b)->ip.fib_index,
+		   ni.tunnel_type, TUNNEL_MODE_P2P, 0, gre_key, &key.gtk_v4);
+      matched = gre_match_key4 (&cache->key.gtk_v4, &key.gtk_v4);
+    }
+
+  tun_sw_if_index = cache->tun_sw_if_index;
+  if (PREDICT_FALSE (!matched))
+    gre_tunnel_get (gm, node, b, next, &key, &cache->key, &tun_sw_if_index, &cache->tun_sw_if_index,
+		    is_ipv6);
+
+  if (PREDICT_TRUE (*next > GRE_INPUT_NEXT_DROP))
+    {
+      vlib_increment_combined_counter (
+	&gm->vnet_main->interface_main.combined_sw_if_counters[VNET_INTERFACE_COUNTER_RX],
+	vm->thread_index, tun_sw_if_index, 1 /* packets */, len /* bytes */);
+      vnet_buffer (b)->sw_if_index[VLIB_RX] = tun_sw_if_index;
+    }
+
+  vnet_buffer (b)->sw_if_index[VLIB_TX] = (u32) ~0;
+
+  if (PREDICT_FALSE (b->flags & VLIB_BUFFER_IS_TRACED))
+    gre_trace (vm, node, b, tun_sw_if_index, ip6, ip4, is_ipv6);
+}
+
 always_inline uword
 gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	   const int is_ipv6)
@@ -143,19 +252,21 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
   u32 *from, n_left_from;
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
   u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
-  u16 cached_protocol = ~0;
-  u32 cached_next_index = SPARSE_VEC_INVALID_INDEX;
-  u32 cached_tun_sw_if_index = ~0;
-  gre_tunnel_key_t cached_key;
+  gre_input_cache_t cache;
 
   from = vlib_frame_vector_args (frame);
   n_left_from = frame->n_vectors;
   vlib_get_buffers (vm, from, bufs, n_left_from);
 
+  /* The cached values are only reused once a tunnel has been found; before
+     that, force a mismatch so that the first packet searches the tables. */
+  cache.protocol = ~0;
+  cache.next_index = SPARSE_VEC_INVALID_INDEX;
+  cache.tun_sw_if_index = ~0;
   if (is_ipv6)
-    clib_memset (&cached_key.gtk_v6, 0xff, sizeof (cached_key.gtk_v6));
+    clib_memset (&cache.key.gtk_v6, 0xff, sizeof (cache.key.gtk_v6));
   else
-    clib_memset (&cached_key.gtk_v4, 0xff, sizeof (cached_key.gtk_v4));
+    clib_memset (&cache.key.gtk_v4, 0xff, sizeof (cache.key.gtk_v4));
 
   while (n_left_from >= 2)
     {
@@ -192,8 +303,9 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	}
 
       /* Calculate total header size for each packet, and drop the packets
-	 that do not carry it: gre[0] and gre[1] are only valid past here. */
-      u16 gre_hdr_size0, gre_hdr_size1;
+	 that do not carry it. A packet of the pair that does carry it keeps
+	 its normal path, so both next[] slots are always written. */
+      u16 gre_hdr_size0 = 0, gre_hdr_size1 = 0;
       u8 gre_hdr_valid0 = gre_input_header_length (vm, b[0], is_ipv6, &gre_hdr_size0);
       u8 gre_hdr_valid1 = gre_input_header_length (vm, b[1], is_ipv6, &gre_hdr_size1);
       if (PREDICT_FALSE (!(gre_hdr_valid0 & gre_hdr_valid1)))
@@ -203,11 +315,15 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	      b[0]->error = node->errors[GRE_ERROR_INPUT_SHORT];
 	      next[0] = GRE_INPUT_NEXT_DROP;
 	    }
+	  else
+	    gre_input_packet (vm, node, gm, b[0], &next[0], gre_hdr_size0, is_ipv6, &cache);
 	  if (!gre_hdr_valid1)
 	    {
 	      b[1]->error = node->errors[GRE_ERROR_INPUT_SHORT];
 	      next[1] = GRE_INPUT_NEXT_DROP;
 	    }
+	  else
+	    gre_input_packet (vm, node, gm, b[1], &next[1], gre_hdr_size1, is_ipv6, &cache);
 	  b += 2;
 	  next += 2;
 	  n_left_from -= 2;
@@ -246,25 +362,23 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  gre_key[1] = clib_net_to_host_u32 (grek->key);
 	}
 
-      if (PREDICT_TRUE (cached_protocol == gre[0]->protocol))
+      if (PREDICT_TRUE (cache.protocol == gre[0]->protocol))
 	{
-	  nidx[0] = cached_next_index;
+	  nidx[0] = cache.next_index;
 	}
       else
 	{
-	  cached_next_index = nidx[0] =
-	    sparse_vec_index (gm->next_by_protocol, gre[0]->protocol);
-	  cached_protocol = gre[0]->protocol;
+	  cache.next_index = nidx[0] = sparse_vec_index (gm->next_by_protocol, gre[0]->protocol);
+	  cache.protocol = gre[0]->protocol;
 	}
-      if (PREDICT_TRUE (cached_protocol == gre[1]->protocol))
+      if (PREDICT_TRUE (cache.protocol == gre[1]->protocol))
 	{
-	  nidx[1] = cached_next_index;
+	  nidx[1] = cache.next_index;
 	}
       else
 	{
-	  cached_next_index = nidx[1] =
-	    sparse_vec_index (gm->next_by_protocol, gre[1]->protocol);
-	  cached_protocol = gre[1]->protocol;
+	  cache.next_index = nidx[1] = sparse_vec_index (gm->next_by_protocol, gre[1]->protocol);
+	  cache.protocol = gre[1]->protocol;
 	}
 
       ni[0] = vec_elt (gm->next_by_protocol, nidx[0]);
@@ -305,8 +419,8 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  gre_mk_key6 (&ip6[1]->dst_address, &ip6[1]->src_address,
 		       vnet_buffer (b[1])->ip.fib_index, type[1],
 		       TUNNEL_MODE_P2P, 0, gre_key[1], &key[1].gtk_v6);
-	  matched[0] = gre_match_key6 (&cached_key.gtk_v6, &key[0].gtk_v6);
-	  matched[1] = gre_match_key6 (&cached_key.gtk_v6, &key[1].gtk_v6);
+	  matched[0] = gre_match_key6 (&cache.key.gtk_v6, &key[0].gtk_v6);
+	  matched[1] = gre_match_key6 (&cache.key.gtk_v6, &key[1].gtk_v6);
 	}
       else
 	{
@@ -316,18 +430,18 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  gre_mk_key4 (ip4[1]->dst_address, ip4[1]->src_address,
 		       vnet_buffer (b[1])->ip.fib_index, type[1],
 		       TUNNEL_MODE_P2P, 0, gre_key[1], &key[1].gtk_v4);
-	  matched[0] = gre_match_key4 (&cached_key.gtk_v4, &key[0].gtk_v4);
-	  matched[1] = gre_match_key4 (&cached_key.gtk_v4, &key[1].gtk_v4);
+	  matched[0] = gre_match_key4 (&cache.key.gtk_v4, &key[0].gtk_v4);
+	  matched[1] = gre_match_key4 (&cache.key.gtk_v4, &key[1].gtk_v4);
 	}
 
-      tun_sw_if_index[0] = cached_tun_sw_if_index;
-      tun_sw_if_index[1] = cached_tun_sw_if_index;
+      tun_sw_if_index[0] = cache.tun_sw_if_index;
+      tun_sw_if_index[1] = cache.tun_sw_if_index;
       if (PREDICT_FALSE (!matched[0]))
-	gre_tunnel_get (gm, node, b[0], &next[0], &key[0], &cached_key,
-			&tun_sw_if_index[0], &cached_tun_sw_if_index, is_ipv6);
+	gre_tunnel_get (gm, node, b[0], &next[0], &key[0], &cache.key, &tun_sw_if_index[0],
+			&cache.tun_sw_if_index, is_ipv6);
       if (PREDICT_FALSE (!matched[1]))
-	gre_tunnel_get (gm, node, b[1], &next[1], &key[1], &cached_key,
-			&tun_sw_if_index[1], &cached_tun_sw_if_index, is_ipv6);
+	gre_tunnel_get (gm, node, b[1], &next[1], &key[1], &cache.key, &tun_sw_if_index[1],
+			&cache.tun_sw_if_index, is_ipv6);
 
       if (PREDICT_TRUE (next[0] > GRE_INPUT_NEXT_DROP))
 	{
@@ -365,126 +479,22 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 
   while (n_left_from >= 1)
     {
-      const ip6_header_t *ip6[1];
-      const ip4_header_t *ip4[1];
-      const gre_header_t *gre[1];
-      u32 nidx[1];
-      next_info_t ni[1];
-      u8 type[1];
-      u16 version[1];
-      u32 len[1];
-      gre_tunnel_key_t key[1];
-      u8 matched[1];
-      u32 tun_sw_if_index[1];
-
       if (PREDICT_TRUE (n_left_from >= 3))
 	{
 	  vlib_prefetch_buffer_data (b[1], LOAD);
 	  vlib_prefetch_buffer_header (b[2], STORE);
 	}
 
-      /* ip4/ip6_local hands us the ip header, not the gre header */
-      if (is_ipv6)
-	ip6[0] = vlib_buffer_get_current (b[0]);
-      else
-	ip4[0] = vlib_buffer_get_current (b[0]);
-
       /* Calculate total header size and drop the packet that does not carry
-	 it: gre[0] is only valid past here. */
-      u16 gre_hdr_size;
+	 it. */
+      u16 gre_hdr_size = 0;
       if (PREDICT_FALSE (!gre_input_header_length (vm, b[0], is_ipv6, &gre_hdr_size)))
 	{
 	  b[0]->error = node->errors[GRE_ERROR_INPUT_SHORT];
 	  next[0] = GRE_INPUT_NEXT_DROP;
-	  b += 1;
-	  next += 1;
-	  n_left_from -= 1;
-	  continue;
-	}
-
-      /* Single buffer advance */
-      if (is_ipv6)
-	{
-	  gre[0] = (void *) (ip6[0] + 1);
-	  vlib_buffer_advance (b[0], sizeof (*ip6[0]) + gre_hdr_size);
 	}
       else
-	{
-	  gre[0] = (void *) (ip4[0] + 1);
-	  vlib_buffer_advance (b[0], sizeof (*ip4[0]) + gre_hdr_size);
-	}
-
-      /* GRE key processing here */
-      gre_key_t gre_key = 0;
-      if (gre[0]->flags_and_version & clib_host_to_net_u16 (GRE_FLAGS_KEY))
-	{
-	  gre_header_with_key_t *grek = (gre_header_with_key_t *) gre[0];
-	  gre_key = clib_net_to_host_u32 (grek->key);
-	}
-
-      if (PREDICT_TRUE (cached_protocol == gre[0]->protocol))
-	{
-	  nidx[0] = cached_next_index;
-	}
-      else
-	{
-	  cached_next_index = nidx[0] =
-	    sparse_vec_index (gm->next_by_protocol, gre[0]->protocol);
-	  cached_protocol = gre[0]->protocol;
-	}
-
-      ni[0] = vec_elt (gm->next_by_protocol, nidx[0]);
-      next[0] = ni[0].next_index;
-      type[0] = ni[0].tunnel_type;
-
-      b[0]->error = nidx[0] == SPARSE_VEC_INVALID_INDEX ?
-		      node->errors[GRE_ERROR_UNKNOWN_PROTOCOL] :
-		      node->errors[GRE_ERROR_NONE];
-
-      version[0] = clib_net_to_host_u16 (gre[0]->flags_and_version);
-      version[0] &= GRE_VERSION_MASK;
-
-      b[0]->error =
-	version[0] ? node->errors[GRE_ERROR_UNSUPPORTED_VERSION] : b[0]->error;
-      next[0] = version[0] ? GRE_INPUT_NEXT_DROP : next[0];
-
-      len[0] = vlib_buffer_length_in_chain (vm, b[0]);
-
-      if (is_ipv6)
-	{
-	  gre_mk_key6 (&ip6[0]->dst_address, &ip6[0]->src_address,
-		       vnet_buffer (b[0])->ip.fib_index, type[0],
-		       TUNNEL_MODE_P2P, 0, gre_key, &key[0].gtk_v6);
-	  matched[0] = gre_match_key6 (&cached_key.gtk_v6, &key[0].gtk_v6);
-	}
-      else
-	{
-	  gre_mk_key4 (ip4[0]->dst_address, ip4[0]->src_address,
-		       vnet_buffer (b[0])->ip.fib_index, type[0],
-		       TUNNEL_MODE_P2P, 0, gre_key, &key[0].gtk_v4);
-	  matched[0] = gre_match_key4 (&cached_key.gtk_v4, &key[0].gtk_v4);
-	}
-
-      tun_sw_if_index[0] = cached_tun_sw_if_index;
-      if (PREDICT_FALSE (!matched[0]))
-	gre_tunnel_get (gm, node, b[0], &next[0], &key[0], &cached_key,
-			&tun_sw_if_index[0], &cached_tun_sw_if_index, is_ipv6);
-
-      if (PREDICT_TRUE (next[0] > GRE_INPUT_NEXT_DROP))
-	{
-	  vlib_increment_combined_counter (
-	    &gm->vnet_main->interface_main
-	       .combined_sw_if_counters[VNET_INTERFACE_COUNTER_RX],
-	    vm->thread_index, tun_sw_if_index[0], 1 /* packets */,
-	    len[0] /* bytes */);
-	  vnet_buffer (b[0])->sw_if_index[VLIB_RX] = tun_sw_if_index[0];
-	}
-
-      vnet_buffer (b[0])->sw_if_index[VLIB_TX] = (u32) ~0;
-
-      if (PREDICT_FALSE (b[0]->flags & VLIB_BUFFER_IS_TRACED))
-	gre_trace (vm, node, b[0], tun_sw_if_index[0], ip6[0], ip4[0],
-		   is_ipv6);
+	gre_input_packet (vm, node, gm, b[0], &next[0], gre_hdr_size, is_ipv6, &cache);
 
       b += 1;
       next += 1;
