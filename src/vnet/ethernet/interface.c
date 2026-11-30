@@ -1069,9 +1069,10 @@ vnet_create_sub_interface (u32 sw_if_index, u32 id,
   error = vnet_create_sw_interface (vnm, &template, sub_sw_if_index);
   if (error)
     {
-      /* vnet_create_sw_interface() rolled back its own state; release the
-       * error and keep the status callers expect. */
-      clib_error_free (error);
+      /* vnet_create_sw_interface() rolled back its own state. Report the
+       * error so the driver's message reaches the log, and keep the status
+       * callers expect. */
+      clib_error_report (error);
       return (VNET_API_ERROR_UNSPECIFIED);
     }
 
