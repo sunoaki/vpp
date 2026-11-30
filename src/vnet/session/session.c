@@ -1781,19 +1781,51 @@ session_transport_cleanup (session_t * s)
 }
 
 /**
+ * Release the worker mqs segment built by session_vpp_wrk_mqs_alloc()
+ *
+ * Only the queues attached before the failure have a shared queue and an
+ * open event fd, so the queue vector is trimmed to those before the
+ * segment's own cleanup runs over it. The segment is owned by session_main
+ * rather than by a fifo segment pool, which rules out fifo_segment_delete(),
+ * and its ssvm must be dropped last because the queues live inside it.
+ */
+static void
+session_vpp_wrk_mqs_seg_free (session_main_t *smm, u32 n_attached)
+{
+  fifo_segment_t *mqs_seg = &smm->wrk_mqs_segment;
+  u32 i;
+
+  /* The queue vector exists once the first allocation is attempted, with
+   * every entry still zeroed: trimming its length keeps fifo_segment_cleanup
+   * off the entries that never got a queue and an event fd. */
+  vec_set_len (mqs_seg->mqs, n_attached);
+
+  fifo_segment_cleanup (mqs_seg);
+  ssvm_delete (&mqs_seg->ssvm);
+  clib_memset (mqs_seg, 0, sizeof (*mqs_seg));
+
+  for (i = 0; i < vec_len (smm->wrk); i++)
+    smm->wrk[i].vpp_event_queue = 0;
+}
+
+/**
  * Allocate worker mqs in share-able segment
  *
  * That can only be a newly created memfd segment, that must be mapped
  * by all apps/stack users unless private rx mqs are enabled.
+ *
+ * Returns 0 once the segment and one queue per worker are allocated, and
+ * non-zero otherwise. A failed attempt releases everything it allocated
+ * so that a later attempt starts from the same state as the first one.
  */
-void
+int
 session_vpp_wrk_mqs_alloc (session_main_t *smm)
 {
   u32 mq_q_length = 2048, evt_size = sizeof (session_event_t);
   fifo_segment_t *mqs_seg = &smm->wrk_mqs_segment;
   svm_msg_q_cfg_t _cfg, *cfg = &_cfg;
   uword mqs_seg_size;
-  int i;
+  u32 n_mqs, i;
 
   mq_q_length = clib_max (mq_q_length, smm->configured_wrk_mq_length);
 
@@ -1822,16 +1854,28 @@ session_vpp_wrk_mqs_alloc (session_main_t *smm)
   if (ssvm_server_init (&mqs_seg->ssvm, SSVM_SEGMENT_MEMFD))
     {
       clib_warning ("failed to initialize queue segment");
-      return;
+      vec_free (mqs_seg->ssvm.name);
+      clib_memset (mqs_seg, 0, sizeof (*mqs_seg));
+      return -1;
     }
 
   fifo_segment_init (mqs_seg);
 
   /* Special fifo segment that's filled only with mqs */
-  mqs_seg->h->n_mqs = vec_len (smm->wrk);
+  mqs_seg->h->n_mqs = n_mqs = vec_len (smm->wrk);
 
-  for (i = 0; i < vec_len (smm->wrk); i++)
-    smm->wrk[i].vpp_event_queue = fifo_segment_msg_q_alloc (mqs_seg, i, cfg);
+  for (i = 0; i < n_mqs; i++)
+    {
+      smm->wrk[i].vpp_event_queue = fifo_segment_msg_q_alloc (mqs_seg, i, cfg);
+      if (!smm->wrk[i].vpp_event_queue)
+	{
+	  clib_warning ("failed to allocate event queue for worker %u", i);
+	  session_vpp_wrk_mqs_seg_free (smm, i);
+	  return -1;
+	}
+    }
+
+  return 0;
 }
 
 fifo_segment_t *
@@ -2090,8 +2134,16 @@ session_manager_main_enable (vlib_main_t *vm,
   if (num_threads < 1)
     return clib_error_return (0, "n_thread_stacks not set");
 
-  /* Allocate cache line aligned worker contexts */
+  /* Allocate cache line aligned worker contexts. The worker event queues
+   * are allocated first: their segment has no owner pool to hand it back
+   * to, so failing before the per-worker contexts exist keeps the failure
+   * path to releasing that segment alone. */
   vec_validate_aligned (smm->wrk, num_threads - 1, CLIB_CACHE_LINE_BYTES);
+
+  /* Allocate vpp event queues segment and queue */
+  if (session_vpp_wrk_mqs_alloc (smm))
+    return clib_error_return (0, "failed to allocate worker event queues");
+
   clib_spinlock_init (&session_main.pool_realloc_lock);
 
   for (i = 0; i < num_threads; i++)
@@ -2113,9 +2165,6 @@ session_manager_main_enable (vlib_main_t *vm,
       if (!smm->no_adaptive && smm->use_private_rx_mqs)
 	session_wrk_enable_adaptive_mode (wrk);
     }
-
-  /* Allocate vpp event queues segment and queue */
-  session_vpp_wrk_mqs_alloc (smm);
 
   /* Initialize segment manager properties */
   segment_manager_main_init (smm->no_dump_segments);
@@ -2312,6 +2361,9 @@ vnet_session_enable_disable (vlib_main_t *vm,
 	return 0;
 
       error = session_manager_main_enable (vm, args->rt_engine_type);
+      if (error)
+	return error;
+
       session_node_enable_disable (1);
     }
   else
@@ -2350,6 +2402,7 @@ static clib_error_t *
 session_main_loop_init (vlib_main_t * vm)
 {
   session_main_t *smm = &session_main;
+  clib_error_t *error = 0;
 
   if (smm->session_enable_asap)
     {
@@ -2358,8 +2411,11 @@ session_main_loop_init (vlib_main_t * vm)
 					       smm->rt_engine_type };
 
       vlib_worker_thread_barrier_sync (vm);
-      vnet_session_enable_disable (vm, &args);
+      error = vnet_session_enable_disable (vm, &args);
       vlib_worker_thread_barrier_release (vm);
+
+      if (error)
+	return error;
     }
   return 0;
 }
