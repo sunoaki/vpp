@@ -26,7 +26,7 @@ vl_api_map_add_domain_t_handler (vl_api_map_add_domain_t * mp)
   map_main_t *mm = &map_main;
   vl_api_map_add_domain_reply_t *rmp;
   int rv = 0;
-  u32 index;
+  u32 index = ~0;
   u8 flags = 0;
 
   mp->tag[ARRAY_LEN (mp->tag) - 1] = '\0';

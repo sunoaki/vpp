@@ -106,6 +106,25 @@ map_create_domain (ip4_address_t * ip4_prefix,
   map_main_t *mm = &map_main;
   map_domain_t *d;
 
+  /* The prefix lengths index fixed-size LPM arrays */
+  if (ip4_prefix_len > 32)
+    {
+      clib_warning ("MAP domain: IPv4 prefix length %d outside 0..32", ip4_prefix_len);
+      return -1;
+    }
+
+  if (ip6_prefix_len > 128)
+    {
+      clib_warning ("MAP domain: IPv6 prefix length %d outside 0..128", ip6_prefix_len);
+      return -1;
+    }
+
+  if (ip6_src_len > 128)
+    {
+      clib_warning ("MAP domain: IPv6 source prefix length %d outside 0..128", ip6_src_len);
+      return -1;
+    }
+
   /* How many, and which bits to grab from the IPv4 DA */
   if (ip4_prefix_len + ea_bits_len < 32)
     {
