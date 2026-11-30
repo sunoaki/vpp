@@ -15,8 +15,11 @@
 #include <vnet/ip/ip6.h>
 #include <vnet/udp/udp_packet.h>
 
-#define foreach_gso_error                                                     \
-  _ (NO_BUFFERS, "no buffers to segment GSO")                                 \
+#define foreach_gso_error                                                                          \
+  _ (NO_BUFFERS, "no buffers to segment GSO")                                                      \
+  _ (INVALID_GSO_SIZE, "invalid gso size")                                                         \
+  _ (INVALID_HDR_OFFSET, "invalid gso header offset")                                              \
+  _ (TOO_MANY_SEGMENTS, "gso packet needs too many segments")                                      \
   _ (UNHANDLED_TYPE, "unhandled gso type")
 
 static char *gso_error_strings[] = {
@@ -175,14 +178,14 @@ tso_segment_vxlan_tunnel_fixup (vlib_main_t *vm,
 }
 
 static_always_inline u16
-tso_alloc_tx_bufs (vlib_main_t * vm,
-		   vnet_interface_per_thread_data_t * ptd,
-		   vlib_buffer_t * b0, u32 n_bytes_b0, u16 l234_sz,
-		   u16 gso_size, u16 first_data_size,
-		   generic_header_offset_t * gho)
+tso_alloc_tx_bufs (vlib_main_t *vm, vnet_interface_per_thread_data_t *ptd, vlib_buffer_t *b0,
+		   u32 n_bytes_b0, u16 l234_sz, u16 gso_size, u16 first_data_size,
+		   generic_header_offset_t *gho)
 {
-  u16 n_alloc, size;
-  u16 first_packet_length = l234_sz + first_data_size;
+  u16 n_alloc;
+  u32 size;
+  u32 first_packet_length = (u32) l234_sz + first_data_size;
+  u32 n_bufs = 1;
 
   /*
    * size is the amount of data per segmented buffer except the 1st
@@ -190,24 +193,28 @@ tso_alloc_tx_bufs (vlib_main_t * vm,
    * l2_hdr_offset is an offset == current_data of vlib_buffer_t.
    * l234_sz is hdr_sz from l2_hdr_offset.
    */
-  size =
-    clib_min (gso_size, vlib_buffer_get_default_data_size (vm) - l234_sz
-	      - gho->l2_hdr_offset);
+  size = clib_min (gso_size, vlib_buffer_get_default_data_size (vm) - (u32) l234_sz -
+			       (u32) gho->l2_hdr_offset);
 
   /*
    * First segmented buffer length is calculated separately.
    * As it may contain less data than gso_size (when gso_size is
    * greater than current_length of 1st buffer from GSO chained
    * buffers) and/or size calculated above.
-   */
-  u16 n_bufs = 1;
-
-  /*
+   *
    * Total packet length minus first packet length including l234 header.
    * rounded-up division
    */
   ASSERT (n_bytes_b0 > first_packet_length);
-  n_bufs += ((n_bytes_b0 - first_packet_length + (size - 1)) / size);
+  n_bufs += (n_bytes_b0 - first_packet_length + (size - 1)) / size;
+
+  /*
+   * A small size makes the segment count far exceed what a u16 can hold.
+   * Truncating it would size the vector to the truncated count while the
+   * copy loop runs to the full packet, indexing past its end.
+   */
+  if (PREDICT_FALSE (n_bufs > 0xffff))
+    return 0;
 
   vec_validate (ptd->split_buffers, n_bufs - 1);
 
@@ -328,17 +335,32 @@ tso_fixup_segmented_buf (vlib_main_t * vm, vlib_buffer_t * b0, u8 tcp_flags,
  */
 
 static_always_inline u32
-tso_segment_buffer (vlib_main_t * vm, vnet_interface_per_thread_data_t * ptd,
-		    u32 sbi0, vlib_buffer_t * sb0,
-		    generic_header_offset_t * gho, u32 n_bytes_b0, int is_l2,
+tso_segment_buffer (vlib_main_t *vm, vnet_interface_per_thread_data_t *ptd, u32 sbi0,
+		    vlib_buffer_t *sb0, generic_header_offset_t *gho, u32 n_bytes_b0, int is_l2,
 		    int is_ip6)
 {
   u32 n_tx_bytes = 0;
   u16 gso_size = vnet_buffer2 (sb0)->gso_size;
+  u16 l234_sz = gho->hdr_sz;
+  i32 data_sz = (i32) sb0->current_length - (i32) l234_sz;
+  i32 seg_room =
+    (i32) vlib_buffer_get_default_data_size (vm) - (i32) l234_sz - (i32) gho->l2_hdr_offset;
 
   u8 save_tcp_flags = 0;
   u8 tcp_flags_no_fin_psh = 0;
   u32 next_tcp_seq = 0;
+
+  /*
+   * gso_size and the header sizes come from the guest or from parsed packet
+   * headers. A zero gso_size or a zero segment payload leaves the segment
+   * count dividing by zero, and headers that do not fit in the first buffer
+   * underflow the lengths used to size and copy the segments.
+   */
+  if (PREDICT_FALSE (gso_size == 0 || gho->l4_hdr_offset < 0 ||
+		     gho->l4_hdr_offset + (i32) sizeof (tcp_header_t) > (i32) sb0->current_length ||
+		     data_sz < 0 || seg_room <= 0 ||
+		     l234_sz >= (i32) vlib_buffer_length_in_chain (vm, sb0)))
+    return 0;
 
   tcp_header_t *tcp =
     (tcp_header_t *) (vlib_buffer_get_current (sb0) + gho->l4_hdr_offset);
@@ -350,13 +372,11 @@ tso_segment_buffer (vlib_main_t * vm, vnet_interface_per_thread_data_t * ptd,
 
   u32 default_bflags =
     sb0->flags & ~(VNET_BUFFER_F_GSO | VLIB_BUFFER_NEXT_PRESENT);
-  u16 l234_sz = gho->hdr_sz;
   int first_data_size = clib_min (gso_size, sb0->current_length - l234_sz);
   next_tcp_seq += first_data_size;
 
-  if (PREDICT_FALSE
-      (!tso_alloc_tx_bufs
-       (vm, ptd, sb0, n_bytes_b0, l234_sz, gso_size, first_data_size, gho)))
+  if (PREDICT_FALSE (
+	!tso_alloc_tx_bufs (vm, ptd, sb0, n_bytes_b0, l234_sz, gso_size, first_data_size, gho)))
     return 0;
 
   vlib_buffer_t *b0 = vlib_get_buffer (vm, ptd->split_buffers[0]);
@@ -676,14 +696,24 @@ vnet_gso_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  /* undo the counting. */
 		  u32 n_tx_bytes = 0;
 
-		  n_tx_bytes =
-		    gso_segment_buffer_inline (vm, ptd, b[0], is_l2);
+		  n_tx_bytes = gso_segment_buffer_inline (vm, ptd, b[0], is_l2);
 
 		  if (PREDICT_FALSE (n_tx_bytes == 0))
 		    {
-		      drop_one_buffer_and_count (vm, vnm, node, from - 1,
-						 hi->sw_if_index,
-						 GSO_ERROR_NO_BUFFERS);
+		      gso_segment_geometry_t geometry = { 0 };
+		      u32 drop_error_code = GSO_ERROR_NO_BUFFERS;
+		      gso_segment_validation_t validation;
+
+		      validation = gso_segment_validate (vm, b[0], &geometry);
+		      if (validation == GSO_SEGMENT_INVALID_GSO_SIZE)
+			drop_error_code = GSO_ERROR_INVALID_GSO_SIZE;
+		      else if (validation == GSO_SEGMENT_INVALID_HDR_OFFSET)
+			drop_error_code = GSO_ERROR_INVALID_HDR_OFFSET;
+		      else if (validation == GSO_SEGMENT_TOO_MANY_SEGMENTS)
+			drop_error_code = GSO_ERROR_TOO_MANY_SEGMENTS;
+
+		      drop_one_buffer_and_count (vm, vnm, node, from - 1, hi->sw_if_index,
+						 drop_error_code);
 		      b += 1;
 		      continue;
 		    }
