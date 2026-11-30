@@ -70,6 +70,47 @@ det44_add_del_addr_to_fib (ip4_address_t * addr, u8 p_len, u32 sw_if_index,
     }
 }
 
+/*
+ * sharing_ratio is 2^(out_plen - in_plen) and ports_per_host is
+ * (65535 - 1023) / sharing_ratio, so both prefix lengths have to be
+ * ranged against each other before either division runs. An inside
+ * prefix longer than the outside prefix makes the exponent negative and
+ * the ratio zero; a range wider than 15 bits leaves no port per host,
+ * which the reverse lookup then divides by. A length above 32 indexes
+ * past ip4_main.fib_masks, and a length below 2 shifts the signed
+ * literal 1 by 31 or more.
+ *
+ * A map also sizes its session table from
+ * DET44_SES_PER_USER * 2^(32 - in_plen), and snat_det_user_ses_offset
+ * derives offsets into that table in u32, so the count has to stay
+ * there. The range check above leaves in_plen in [2, 32] before the
+ * count is computed.
+ */
+static int
+det44_map_prefix_lengths_check (u8 in_plen, u8 out_plen)
+{
+  u64 ses_count;
+
+  if (in_plen < 2 || out_plen > 32 || in_plen > out_plen || out_plen - in_plen > 15)
+    {
+      det44_log_err ("det44 map needs 2 <= in_plen <= out_plen <= 32 and "
+		     "out_plen - in_plen <= 15, got in_plen %u out_plen %u",
+		     in_plen, out_plen);
+      return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
+    }
+
+  ses_count = (u64) DET44_SES_PER_USER << (32 - in_plen);
+  if (ses_count > CLIB_U32_MAX)
+    {
+      det44_log_err ("det44 map with in_plen %u out_plen %u sizes a session "
+		     "table a u32 offset cannot address",
+		     in_plen, out_plen);
+      return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
+    }
+
+  return 0;
+}
+
 /**
  * @brief Add/delete deterministic NAT mapping.
  *
@@ -93,6 +134,11 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
   det44_interface_t *i;
   snat_det_map_t *mp;
   u8 found = 0;
+  int rv;
+
+  rv = det44_map_prefix_lengths_check (in_plen, out_plen);
+  if (rv)
+    return rv;
 
   in_cmp.as_u32 = in_addr->as_u32 & ip4_main.fib_masks[in_plen];
   out_cmp.as_u32 = out_addr->as_u32 & ip4_main.fib_masks[out_plen];
@@ -127,9 +173,11 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
       mp->sharing_ratio = (1 << (32 - in_plen)) / (1 << (32 - out_plen));
       mp->ports_per_host = (65535 - 1023) / mp->sharing_ratio;
 
-      vec_validate_init_empty (mp->sessions,
-			       DET44_SES_PER_USER * (1 << (32 - in_plen)) -
-			       1, empty_snat_det_session);
+      /* The check above admits a count up to CLIB_U32_MAX, which an int
+	 expression cannot hold, so the index is formed in u64 and only
+	 then narrowed by the vector code. */
+      vec_validate_init_empty (mp->sessions, ((u64) DET44_SES_PER_USER << (32 - in_plen)) - 1,
+			       empty_snat_det_session);
     }
   else
     {
