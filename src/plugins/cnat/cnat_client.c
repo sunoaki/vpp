@@ -170,8 +170,7 @@ cnat_client_add_pfx (const ip_address_t *pfx, u8 pfx_len, u32 fib_index, u32 fwd
   if (NULL != cc)
     return (cc - cnat_client_pool);
 
-
-  pool_get_aligned (cnat_client_pool, cc, CLIB_CACHE_LINE_BYTES);
+  pool_get_aligned_zero (cnat_client_pool, cc, CLIB_CACHE_LINE_BYTES);
   cc->cc_locks = 1;
   cci = cc - cnat_client_pool;
   cc->parent_cci = cci;
