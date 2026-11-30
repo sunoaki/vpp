@@ -167,6 +167,15 @@ vlib_node_unserialize (u8 * vector)
 
   nstat_vms = unserialize_likely_small_unsigned_integer (sm);
 
+  /*
+   * nstat_vms is a thread count, so 0 means an empty node graph.
+   * Subtracting one from a zero count would wrap to ~0 and size the
+   * vector for 2^32 pointers (tens of GB), so return nothing instead,
+   * as vlib_node_get_nodes does on the serializing side.
+   */
+  if (nstat_vms == 0)
+    return nodes_by_thread;
+
   vec_validate (nodes_by_thread, nstat_vms - 1);
   vec_set_len (nodes_by_thread, 0);
 
