@@ -11,7 +11,12 @@
 
 /**
  * @brief PT node trace
+ *
+ * PT_BEHAVIOR_NONE is used in the trace only: the output interface has no
+ * sr_pt_iface configured, so no behavior was applied to the packet.
  */
+#define PT_BEHAVIOR_NONE 3
+
 typedef struct
 {
   u32 iface;
@@ -40,6 +45,12 @@ format_pt_trace (u8 *s, va_list *args)
 	format_vnet_sw_if_index_name, vnet_get_main (), t->iface, t->id,
 	t->load, clib_host_to_net_u32 (t->t64.sec),
 	clib_host_to_net_u32 (t->t64.nsec), t->tts_template, t->tts);
+      break;
+    case PT_BEHAVIOR_NONE:
+      s = format (s,
+		  "Behavior None, outgoing interface %U has no SRv6 PT "
+		  "configuration",
+		  format_vnet_sw_if_index_name, vnet_get_main (), t->iface);
       break;
     default:
       break;
@@ -101,8 +112,6 @@ VLIB_NODE_FN (sr_pt_node)
   from = vlib_frame_vector_args (from_frame);
   n_left_from = from_frame->n_vectors;
   next_index = node->cached_next_index;
-  u8 pt_behavior = ~(u8) 0;
-  sr_pt_iface_t *ls = 0;
   while (n_left_from > 0)
     {
       u32 n_left_to_next;
@@ -121,6 +130,7 @@ VLIB_NODE_FN (sr_pt_node)
 	  u32 next0 = 0;
 	  ethernet_header_t *en0;
 	  ip6_header_t *ip0 = 0;
+	  sr_pt_iface_t *ls;
 	  bi0 = from[0];
 	  to_next[0] = bi0;
 	  from += 1;
@@ -136,19 +146,28 @@ VLIB_NODE_FN (sr_pt_node)
 	      en0 = vlib_buffer_get_current (b0);
 	      ip0 = (void *) (en0 + 1);
 	      pt_midpoint_processing (vm, node, b0, ip0, ls, t64);
-	      pt_behavior = PT_BEHAVIOR_MID;
 	    }
 	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
 	    {
 	      pt_trace_t *tr = vlib_add_trace (vm, node, b0, sizeof (*tr));
 	      tr->iface = iface;
-	      tr->id = ls->id;
-	      tr->load = ls->egress_load;
-	      tr->tts_template = ls->tts_template;
 	      tr->t64.sec = t64.sec;
 	      tr->t64.nsec = t64.nsec;
 	      tr->tts = t64.nsec >> 20;
-	      tr->behavior = pt_behavior;
+	      if (ls)
+		{
+		  tr->id = ls->id;
+		  tr->load = ls->egress_load;
+		  tr->tts_template = ls->tts_template;
+		  tr->behavior = PT_BEHAVIOR_MID;
+		}
+	      else
+		{
+		  tr->id = 0;
+		  tr->load = 0;
+		  tr->tts_template = 0;
+		  tr->behavior = PT_BEHAVIOR_NONE;
+		}
 	    }
 	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
 					   n_left_to_next, bi0, next0);
