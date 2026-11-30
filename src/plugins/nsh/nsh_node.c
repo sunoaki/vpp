@@ -106,6 +106,27 @@ nsh_md2_encap (vlib_buffer_t * b, nsh_base_header_t * hdr,
   return;
 }
 
+/* A md2 TLV can only be walked when its header and its declared payload both
+ * sit inside the NSH header the packet announced. The length byte is packet
+ * data, so a value that runs past the header would make the walk read and copy
+ * bytes the packet does not hold. */
+always_inline u8
+nsh_md2_tlv_fits (nsh_md2_data_t *opt0, nsh_md2_data_t *limit0)
+{
+  uword remaining = (u8 *) limit0 - (u8 *) opt0;
+
+  return remaining >= sizeof (nsh_md2_data_t) &&
+	 (uword) opt0->length + sizeof (nsh_md2_data_t) <= remaining;
+}
+
+/* The rewrite vector advertises its length in six bits counting 4-byte words,
+ * so a header longer than NSH_LEN_MASK * 4 cannot be described on the wire even
+ * though the vector itself holds MAX_NSH_HEADER_LEN bytes. */
+#define NSH_MD2_MAX_HEADER_LEN ((uword) NSH_LEN_MASK * 4)
+
+STATIC_ASSERT (NSH_LEN_MASK * 4 <= MAX_NSH_HEADER_LEN,
+	       "the NSH length field must be able to describe the rewrite vector");
+
 always_inline void
 nsh_md2_swap (vlib_buffer_t * b,
 	      nsh_base_header_t * hdr,
@@ -118,8 +139,15 @@ nsh_md2_swap (vlib_buffer_t * b,
   nsh_tlv_header_t *limit0;
   nsh_tlv_header_t *nsh_md2;
   nsh_option_map_t *nsh_option;
-  u8 old_option_size = 0;
-  u8 new_option_size = 0;
+  /* The rewrite vector is MAX_NSH_HEADER_LEN bytes, but the header's six-bit
+   * length field can only describe NSH_MD2_MAX_HEADER_LEN of them, so the
+   * smaller of the two is what a swap may write. */
+  uword capacity = clib_min (vec_len (nsh_entry->rewrite), NSH_MD2_MAX_HEADER_LEN);
+  /* The walk counts into a local so that a packet dropped halfway through
+   * leaves the entry's configured rewrite_size and header length untouched. */
+  uword new_size = sizeof (nsh_base_header_t);
+  uword old_option_size = 0;
+  uword new_option_size = 0;
 
   /* Populate the NSH Header */
   opt0 = (nsh_md2_data_t *) (hdr + 1);
@@ -127,11 +155,16 @@ nsh_md2_swap (vlib_buffer_t * b,
 
   nsh_md2 =
     (nsh_tlv_header_t *) (nsh_entry->rewrite + sizeof (nsh_base_header_t));
-  nsh_entry->rewrite_size = sizeof (nsh_base_header_t);
 
   /* Scan the set of variable metadata, process ones that we understand */
   while (opt0 < limit0)
     {
+      if (PREDICT_FALSE (!nsh_md2_tlv_fits (opt0, limit0)))
+	{
+	  *next = drop_node_val;
+	  return;
+	}
+
       old_option_size = sizeof (nsh_tlv_header_t) + opt0->length;
       /* round to 4-byte */
       old_option_size = ((old_option_size + 3) >> 2) << 2;
@@ -144,16 +177,35 @@ nsh_md2_swap (vlib_buffer_t * b,
 
       if (nm->swap_options[nsh_option->option_id])
 	{
-	  if ((*nm->swap_options[nsh_option->option_id]) (b, opt0, nsh_md2))
+	  /* The swap handler copies the packet's option into the rewrite vector,
+	   * so the room for it has to exist before the call. An entry without a
+	   * rewrite vector leaves no room at all. */
+	  uword room = capacity > new_size ? capacity - new_size : 0;
+
+	  if (PREDICT_FALSE (old_option_size > room))
 	    {
-	      goto next_tlv_md2;
+	      *next = drop_node_val;
+	      return;
+	    }
+
+	  if ((*nm->swap_options[nsh_option->option_id]) (b, opt0, nsh_md2, room))
+	    {
+	      *next = drop_node_val;
+	      return;
 	    }
 
 	  /* option length may be varied */
 	  new_option_size = sizeof (nsh_tlv_header_t) + nsh_md2->length;
 	  /* round to 4-byte */
 	  new_option_size = ((new_option_size + 3) >> 2) << 2;
-	  nsh_entry->rewrite_size += new_option_size;
+	  /* A handler that produced a longer option than the source must still
+	   * leave the header describable and inside the rewrite vector. */
+	  if (PREDICT_FALSE (new_size + new_option_size > capacity))
+	    {
+	      *next = drop_node_val;
+	      return;
+	    }
+	  new_size += new_option_size;
 	  nsh_md2 = (nsh_tlv_header_t *) (((u8 *) nsh_md2) + new_option_size);
 
 	  opt0 = (nsh_tlv_header_t *) (((u8 *) opt0) + old_option_size);
@@ -167,6 +219,7 @@ nsh_md2_swap (vlib_buffer_t * b,
     }
 
   /* update nsh header's length */
+  nsh_entry->rewrite_size = new_size;
   nsh_base = (nsh_base_header_t *) nsh_entry->rewrite;
   nsh_base->length = (nsh_base->length & NSH_TTL_L2_MASK) |
     ((nsh_entry->rewrite_size >> 2) & NSH_LEN_MASK);
@@ -182,7 +235,7 @@ nsh_md2_decap (vlib_buffer_t * b,
   nsh_md2_data_t *opt0;
   nsh_md2_data_t *limit0;
   nsh_option_map_t *nsh_option;
-  u8 option_len = 0;
+  uword option_len = 0;
 
   /* Populate the NSH Header */
   opt0 = (nsh_md2_data_t *) (hdr + 1);
@@ -191,6 +244,12 @@ nsh_md2_decap (vlib_buffer_t * b,
   /* Scan the set of variable metadata, process ones that we understand */
   while (opt0 < limit0)
     {
+      if (PREDICT_FALSE (!nsh_md2_tlv_fits (opt0, limit0)))
+	{
+	  *next = drop_node_val;
+	  return;
+	}
+
       nsh_option = nsh_md2_lookup_option (opt0->class, opt0->type);
       if (nsh_option == NULL)
 	{
