@@ -384,6 +384,11 @@ test_gso_perf (vlib_main_t *vm, gso_test_main_t *gtm)
 
 done:
 
+  for (j = 0; j < vec_len (ptd); j++)
+    {
+      vec_free (ptd[j].split_buffers);
+      vec_free (ptd[j].split_bufs);
+    }
   vec_free (ptd);
   vec_free (buffer_indices);
   return err;
