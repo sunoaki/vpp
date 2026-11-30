@@ -9,7 +9,9 @@
 #include <stdio.h>
 #define __USE_GNU
 #define _GNU_SOURCE
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #ifdef __FreeBSD__
 #define _WANT_UCRED
@@ -178,35 +180,143 @@ vl_socket_client_read2 (socket_client_main_t * scm, int wait)
   return rv;
 }
 
+/*
+ * The control-plane client writes each API message from the calling thread, so a
+ * peer that stops reading must not block that thread forever. One deadline
+ * covers the whole message, header included. The socket is non-blocking, so a
+ * peer that drains slowly is waited for here instead of losing bytes.
+ */
+#define VL_SOCKET_CLIENT_WRITE_TIMEOUT_MS 1000
+
+/* Returned when a message could not be written inside the deadline. */
+#define VL_SOCKET_CLIENT_WRITE_TIMEOUT (-2)
+
+static u64
+vl_socket_client_monotonic_ns (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (u64) ts.tv_sec * 1000000000ULL + (u64) ts.tv_nsec;
+}
+
+/*
+ * Advance the iovec array past n_bytes that writev() accepted. The array holds
+ * at most two entries, so an exhausted entry is dropped by copying the second
+ * into the first.
+ */
+static void
+vl_socket_client_iov_consume (struct iovec *iov, u32 *n_iov, uword n_bytes)
+{
+  while (n_bytes > 0)
+    {
+      if (iov[0].iov_len > n_bytes)
+	{
+	  iov[0].iov_base = (u8 *) iov[0].iov_base + n_bytes;
+	  iov[0].iov_len -= n_bytes;
+	  return;
+	}
+      n_bytes -= iov[0].iov_len;
+      if (*n_iov > 1)
+	iov[0] = iov[1];
+      (*n_iov)--;
+    }
+}
+
 static int
 vl_socket_client_write_internal (socket_client_main_t * scm)
 {
-  int n;
+  struct pollfd pfd = { .fd = scm->socket_fd, .events = POLLOUT };
+  struct iovec iov[2];
   int len = vec_len (scm->socket_tx_buffer);
   msgbuf_t msgbuf = {
     .q = 0,
     .gc_mark_timestamp = 0,
     .data_len = htonl (len),
   };
+  u64 deadline, now, remaining_ms;
+  u32 n_iov;
+  int rv;
+  ssize_t n;
 
-  n = write (scm->socket_fd, &msgbuf, sizeof (msgbuf));
-  if (n < sizeof (msgbuf))
+  /*
+   * Header and body go out in one call, so the message can never be split
+   * inside the header or interleaved with another writer's message.
+   */
+  iov[0].iov_base = &msgbuf;
+  iov[0].iov_len = sizeof (msgbuf);
+  iov[1].iov_base = scm->socket_tx_buffer;
+  iov[1].iov_len = len;
+  n_iov = len ? 2 : 1;
+
+  /*
+   * One deadline for the whole message, taken before any waiting. Monotonic
+   * time is used because clib_time_now() steps forward when the thread moves
+   * to another CPU, which would expire the deadline early.
+   */
+  deadline = vl_socket_client_monotonic_ns () + VL_SOCKET_CLIENT_WRITE_TIMEOUT_MS * 1000000ULL;
+
+  while (n_iov > 0)
     {
-      clib_unix_warning ("socket write (msgbuf)");
-      return -1;
+      /*
+       * Checked on every pass, including passes where writev() made progress,
+       * so a peer that accepts one byte at a time cannot hold the loop open.
+       */
+      now = vl_socket_client_monotonic_ns ();
+      if (now >= deadline)
+	break;
+
+      n = writev (scm->socket_fd, iov, n_iov);
+      if (n > 0)
+	{
+	  vl_socket_client_iov_consume (iov, &n_iov, n);
+	  continue;
+	}
+      if (n == 0)
+	{
+	  clib_unix_warning ("socket writev wrote nothing");
+	  return -1;
+	}
+      if (errno == EINTR)
+	/* The signal interrupted before anything was written; retry at once,
+	 * the deadline above still bounds the loop. */
+	continue;
+      if (errno != EAGAIN && errno != EWOULDBLOCK)
+	{
+	  clib_unix_warning ("socket writev");
+	  return -1;
+	}
+
+      /* Recompute against the current time, since writev() took some of it.
+       * Round up, so the final slice is never shorter than what remains. */
+      now = vl_socket_client_monotonic_ns ();
+      remaining_ms = now < deadline ? (deadline - now + 999999) / 1000000 : 0;
+      rv = poll (&pfd, 1, (int) remaining_ms);
+      if (rv < 0)
+	{
+	  if (errno == EINTR)
+	    continue;
+	  clib_unix_warning ("socket poll");
+	  return -1;
+	}
+      if (rv > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+	{
+	  clib_unix_warning ("socket poll revents 0x%x", (u32) pfd.revents);
+	  return -1;
+	}
     }
 
-  n = write (scm->socket_fd, scm->socket_tx_buffer, len);
-
-  vec_set_len (scm->socket_tx_buffer, 0);
-
-  if (n < len)
+  if (n_iov > 0)
     {
-      clib_unix_warning ("socket write (msg)");
-      return -1;
+      clib_warning ("socket write timed out after %d ms", VL_SOCKET_CLIENT_WRITE_TIMEOUT_MS);
+      return VL_SOCKET_CLIENT_WRITE_TIMEOUT;
     }
 
-  return n;
+  /* Only a fully written message leaves the caller's buffer. The whole frame is
+   * reported so a successful write is always a positive value, including a
+   * message with an empty body. */
+  vec_reset_length (scm->socket_tx_buffer);
+  return sizeof (msgbuf) + len;
 }
 
 int
