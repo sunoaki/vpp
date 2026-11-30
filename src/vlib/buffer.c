@@ -445,15 +445,16 @@ vlib_buffer_chain_append_data_with_alloc (vlib_main_t * vm,
   u16 copied = 0;
   while (data_len)
     {
-      i64 room_left = vlib_buffer_chain_room_left (vm, l);
+      i64 room_left;
       u16 len;
 
-      if (PREDICT_FALSE (room_left < 0))
+      if (PREDICT_FALSE (!vlib_buffer_chain_extent_ok (vm, l)))
 	{
-	  vlib_buffer_chain_report_overrun (vm, l);
+	  vlib_buffer_chain_report_bad_extent (vm, l);
 	  return copied;
 	}
 
+      room_left = vlib_buffer_chain_room_left (vm, l);
       if (room_left == 0)
 	{
 	  if (1 != vlib_buffer_alloc_from_pool (vm, &l->next_buffer, 1,

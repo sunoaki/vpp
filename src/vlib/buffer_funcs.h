@@ -1562,20 +1562,37 @@ vlib_buffer_chain_increase_length (vlib_buffer_t * first,
  * type wide enough for any configured data size. current_data is signed and
  * may point into pre_data, so an unsigned subtraction wraps to a huge value
  * when the buffer already overruns its data area; negative means exactly
- * that. */
+ * that. Only meaningful once vlib_buffer_chain_extent_ok has accepted the
+ * buffer: below pre_data the same subtraction returns a positive, seemingly
+ * roomy value. */
 static_always_inline i64
 vlib_buffer_chain_room_left (vlib_main_t *vm, vlib_buffer_t *b)
 {
   return (i64) vlib_buffer_get_default_data_size (vm) - b->current_data - b->current_length;
 }
 
-/* Report a buffer that already overruns its data area, so the caller can
- * return instead of copying past the end of it. */
-static_always_inline void
-vlib_buffer_chain_report_overrun (vlib_main_t *vm, vlib_buffer_t *b)
+/* Whether the data extent of a chain buffer lies inside the buffer, from
+ * -VLIB_BUFFER_PRE_DATA_SIZE through the end of the data area. A negative room
+ * means current_data + current_length runs past the end. A current_data below
+ * the start of pre_data makes the room look large instead, while the copy
+ * destination lands before the buffer, in pre_data or earlier metadata; the
+ * matching bound inside vlib_buffer_get_current is an ASSERT that a release
+ * build compiles out, so both ends are checked here. */
+static_always_inline int
+vlib_buffer_chain_extent_ok (vlib_main_t *vm, vlib_buffer_t *b)
 {
-  clib_warning ("buffer 0x%x overruns its data area: current data %d, "
-		"length %d, data size %u",
+  if ((signed) b->current_data < (signed) -VLIB_BUFFER_PRE_DATA_SIZE)
+    return 0;
+  return vlib_buffer_chain_room_left (vm, b) >= 0;
+}
+
+/* Report a buffer whose data extent is outside the buffer, so the caller can
+ * return instead of copying outside it. */
+static_always_inline void
+vlib_buffer_chain_report_bad_extent (vlib_main_t *vm, vlib_buffer_t *b)
+{
+  clib_warning ("buffer 0x%x data extent is outside the buffer: "
+		"current data %d, length %d, data size %u",
 		vlib_get_buffer_index (vm, b), b->current_data, b->current_length,
 		vlib_buffer_get_default_data_size (vm));
 }
@@ -1583,22 +1600,23 @@ vlib_buffer_chain_report_overrun (vlib_main_t *vm, vlib_buffer_t *b)
 /* Copy data to the end of the packet and increases its length.
  * It does not allocate new buffers.
  * Returns the number of copied bytes, which is below data_len when the last
- * buffer has less room left, and zero when the last buffer already overruns
- * its data area. */
+ * buffer has less room left, and zero when the data extent of the last buffer
+ * lies outside the buffer altogether. */
 always_inline u16
 vlib_buffer_chain_append_data (vlib_main_t * vm,
 			       vlib_buffer_t * first,
 			       vlib_buffer_t * last, void *data, u16 data_len)
 {
-  i64 room_left = vlib_buffer_chain_room_left (vm, last);
+  i64 room_left;
   u16 len;
 
-  if (PREDICT_FALSE (room_left < 0))
+  if (PREDICT_FALSE (!vlib_buffer_chain_extent_ok (vm, last)))
     {
-      vlib_buffer_chain_report_overrun (vm, last);
+      vlib_buffer_chain_report_bad_extent (vm, last);
       return 0;
     }
 
+  room_left = vlib_buffer_chain_room_left (vm, last);
   len = (u16) clib_min ((i64) data_len, room_left);
   clib_memcpy_fast (vlib_buffer_get_current (last) + last->current_length,
 		    data, len);
@@ -1609,8 +1627,8 @@ vlib_buffer_chain_append_data (vlib_main_t * vm,
 /* Copy data to the end of the packet and increases its length.
  * Allocates additional buffers from the free list if necessary.
  * Returns the number of copied bytes, which is below data_len when the pool
- * cannot supply another buffer or a buffer in the chain already overruns its
- * data area.
+ * cannot supply another buffer or the data extent of a buffer in the chain
+ * lies outside the buffer.
  * 'last' value is modified whenever new buffers are allocated and
  * chained and points to the last buffer in the chain. */
 u16
