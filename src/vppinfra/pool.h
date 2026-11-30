@@ -258,7 +258,7 @@ _pool_put_index (void *p, uword index, uword elt_sz)
 {
   pool_header_t *ph = pool_header (p);
 
-  ASSERT (index < ph->max_elts ? ph->max_elts : vec_len (p));
+  ASSERT (index < (ph->max_elts ? ph->max_elts : vec_len (p)));
   ASSERT (!pool_is_free_index (p, index));
 
   /* Add element to free bitmap and to free list. */
