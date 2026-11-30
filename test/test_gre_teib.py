@@ -361,18 +361,28 @@ class TestGreTeib(VppTestCase):
         teib_adj_fib_remove sends through ip6_ll_table_entry_delete rather than
         fib_table_entry_path_remove. Its entry is in the tunnel's own
         link-local table, and the tunnel is given its own fe80::/128 before
-        the peer, so the table holds two FIB_SOURCE_IP6_ND entries to begin
-        with. ip6_link_interface_add_del removes the interface's own /128 at
-        the low priority, and the table is unlocked only when the count
-        reaches zero, so the peer's /128 is what keeps the table alive until
-        the high-priority callback removes the entry and takes the count from
-        1 to 0. Without the interface's own address that removal would be the
-        high-priority delete's very first entry, and no low-priority teardown
-        would run on the table at all. That branch had no coverage: the suites
-        that use a link-local peer remove it while the tunnel is still there.
-        The peer is created through make_peer like the others, so its next hop
-        is the pg0 remote address of its own family and the peer address is
-        what puts this entry in the link-local path.
+        the peer, so the table holds two FIB_SOURCE_IP6_ND entries when the
+        delete starts. Over that delete the count runs 2 -> 1 -> 0 -> 1 -> 0.
+        At the low priority ip6_link_interface_add_del removes the
+        interface's own /128, taking the count to 1, and then
+        ip6_sw_interface_add_del binds the interface to table 0, which runs
+        teib_walk_table_bind. That walk compares the entry's recorded table
+        with the one the interface is moving to; a link-local entry still
+        records INDEX_INVALID, which teib_entry_add set and the link-local
+        branch of teib_adj_fib_add never changes, so the two differ, the guard
+        does not fire, and the walk removes and re-adds the peer's /128: the
+        remove takes the count to 0 and unlocks the table, and the add creates
+        it again at 1. The high-priority callback then deletes the entry and
+        takes the count to 0 for good, which is why the count reaching zero at
+        the low priority does not strand the entry. What the subTest observes
+        is the outcome of that sequence, the empty dump once the tunnel is
+        gone and the reuse case after it; it reads no count, so the count
+        above is what the code does, not something the assertions pin. That
+        branch had no coverage: the suites that use a link-local peer remove
+        it while the tunnel is still there. The peer is created through
+        make_peer like the others, so its next hop is the pg0 remote address
+        of its own family and the peer address is what puts this entry in the
+        link-local path.
         """
         cases = [
             (False, "198.19.0.6"),
