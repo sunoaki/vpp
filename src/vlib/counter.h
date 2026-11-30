@@ -352,8 +352,10 @@ vlib_log2_histogram_bin_index (const vlib_log2_histogram_main_t *hm, u32 value)
   int bin = log2_val - min_exp;
   if (bin < 0)
     bin = 0;
-  if (bin >= n_bins)
-    bin = n_bins - 1;
+  /* bins[0] holds min_exp and bin b is stored at bins[b + 1], so the last
+     representable bin is n_bins - 2 and the writer offset keeps it in range. */
+  if (bin > n_bins - 2)
+    bin = n_bins - 2;
   return (u8) bin;
 }
 
