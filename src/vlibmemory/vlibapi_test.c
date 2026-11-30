@@ -361,6 +361,35 @@ api_show_threads (vat_main_t *vam)
   return ret;
 }
 
+/*
+ * vlib_node_unserialize returns one separately allocated node vector per
+ * thread, and each node in it holds its own name and next_nodes vectors,
+ * so releasing a decoded graph has to walk every thread, not just thread 0.
+ */
+static void
+free_node_graph (vat_main_t *vam)
+{
+  vlib_node_t **nodes;
+  vlib_node_t *node;
+  uword i, j;
+
+  hash_free (vam->graph_node_index_by_name);
+
+  for (i = 0; i < vec_len (vam->graph_nodes); i++)
+    {
+      nodes = vam->graph_nodes[i];
+      for (j = 0; j < vec_len (nodes); j++)
+	{
+	  node = nodes[j];
+	  vec_free (node->name);
+	  vec_free (node->next_nodes);
+	  vec_free (node);
+	}
+      vec_free (nodes);
+    }
+  vec_free (vam->graph_nodes);
+}
+
 static void
 vl_api_get_node_graph_reply_t_handler (vl_api_get_node_graph_reply_t *mp)
 {
@@ -395,20 +424,7 @@ vl_api_get_node_graph_reply_t_handler (vl_api_get_node_graph_reply_t *mp)
 
   vl_msg_pop_heap (oldheap);
 
-  if (vam->graph_nodes)
-    {
-      hash_free (vam->graph_node_index_by_name);
-
-      for (i = 0; i < vec_len (vam->graph_nodes[0]); i++)
-	{
-	  node = vam->graph_nodes[0][i];
-	  vec_free (node->name);
-	  vec_free (node->next_nodes);
-	  vec_free (node);
-	}
-      vec_free (vam->graph_nodes[0]);
-      vec_free (vam->graph_nodes);
-    }
+  free_node_graph (vam);
 
   vam->graph_nodes = vlib_node_unserialize (pvt_copy);
   vec_free (pvt_copy);
@@ -422,7 +438,7 @@ vl_api_get_node_graph_reply_t_handler (vl_api_get_node_graph_reply_t *mp)
   if (vam->graph_nodes == 0 || vec_len (vam->graph_nodes) == 0 ||
       vec_len (vam->graph_nodes[0]) == 0)
     {
-      vec_free (vam->graph_nodes);
+      free_node_graph (vam);
       errmsg ("get_node_graph reply contains no nodes");
       if (vam->async_mode)
 	vam->async_errors++;
