@@ -21,6 +21,12 @@ extern u8 * format_nsh_node_map_trace (u8 * s, va_list * args);
 extern u8 * format_nsh_pop_header (u8 * s, va_list * args);
 extern u8 * format_nsh_pop_node_map_trace (u8 * s, va_list * args);
 
+/* Numbered after the shared NSH errors so that their codes do not shift. */
+enum
+{
+  NSH_POP_ERROR_BAD_LEN = NSH_NODE_N_ERROR,
+};
+
 static uword
 nsh_pop_inline (vlib_main_t * vm,
                vlib_node_runtime_t * node,
@@ -82,11 +88,11 @@ nsh_pop_inline (vlib_main_t * vm,
 	  b1 = vlib_get_buffer(vm, bi1);
 	  hdr0 = vlib_buffer_get_current(b0);
           nsp_nsi0 = hdr0->nsp_nsi;
-          header_len0 = hdr0->length * 4;
+	  header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
 
-          hdr1 = vlib_buffer_get_current(b1);
+	  hdr1 = vlib_buffer_get_current (b1);
 	  nsp_nsi1 = hdr1->nsp_nsi;
-	  header_len1 = hdr1->length * 4;
+	  header_len1 = (hdr1->length & NSH_LEN_MASK) * 4;
 
 	  /* Process packet 0 */
 	  entry0 = hash_get_mem(nm->nsh_mapping_by_key, &nsp_nsi0);
@@ -116,7 +122,15 @@ nsh_pop_inline (vlib_main_t * vm,
 	          //vnet_buffer(b0)->sw_if_index[VLIB_RX] = map0->sw_if_index;
         	}
 
-              /* Pop NSH header */
+	      if (PREDICT_FALSE (header_len0 < sizeof (nsh_base_header_t) ||
+				 header_len0 > b0->current_length))
+		{
+		  error0 = NSH_POP_ERROR_BAD_LEN;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace0;
+		}
+
+	      /* Pop NSH header */
 	      vlib_buffer_advance(b0, (word)header_len0);
 	      goto trace0;
 	    }
@@ -164,7 +178,15 @@ nsh_pop_inline (vlib_main_t * vm,
 	          //vnet_buffer(b1)->sw_if_index[VLIB_RX] = map1->sw_if_index;
         	}
 
-              /* Pop NSH header */
+	      if (PREDICT_FALSE (header_len1 < sizeof (nsh_base_header_t) ||
+				 header_len1 > b1->current_length))
+		{
+		  error1 = NSH_POP_ERROR_BAD_LEN;
+		  next1 = NSH_NODE_NEXT_DROP;
+		  goto trace1;
+		}
+
+	      /* Pop NSH header */
 	      vlib_buffer_advance(b1, (word)header_len1);
 	      goto trace1;
 	    }
@@ -214,7 +236,7 @@ nsh_pop_inline (vlib_main_t * vm,
 	  hdr0 = vlib_buffer_get_current(b0);
 
           nsp_nsi0 = hdr0->nsp_nsi;
-          header_len0 = hdr0->length * 4;
+	  header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
 
 	  entry0 = hash_get_mem(nm->nsh_mapping_by_key, &nsp_nsi0);
 
@@ -245,7 +267,15 @@ nsh_pop_inline (vlib_main_t * vm,
 	          //vnet_buffer(b0)->sw_if_index[VLIB_RX] = map0->sw_if_index;
         	}
 
-              /* Pop NSH header */
+	      if (PREDICT_FALSE (header_len0 < sizeof (nsh_base_header_t) ||
+				 header_len0 > b0->current_length))
+		{
+		  error0 = NSH_POP_ERROR_BAD_LEN;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace00;
+		}
+
+	      /* Pop NSH header */
 	      vlib_buffer_advance(b0, (word)header_len0);
 	      goto trace00;
 	    }
@@ -293,10 +323,11 @@ VLIB_NODE_FN (nsh_pop_node) (vlib_main_t * vm, vlib_node_runtime_t * node,
   return nsh_pop_inline (vm, node, from_frame);
 }
 
-static char * nsh_pop_node_error_strings[] = {
+static char *nsh_pop_node_error_strings[] = {
 #define _(sym,string) string,
   foreach_nsh_node_error
 #undef _
+  "nsh header length exceeds the packet",
 };
 
 /* register nsh-input node */
