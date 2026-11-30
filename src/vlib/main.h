@@ -102,6 +102,9 @@ typedef struct vlib_main_t
 
   /* Main loop hw / sw performance counters */
   vlib_node_runtime_perf_callback_set_t vlib_node_runtime_perf_callbacks;
+  /* True while vlib_node_runtime_perf_callbacks holds a callback, so an
+     unregistered dispatch does not have to probe the set. */
+  u8 vlib_node_runtime_perf_callbacks_installed;
 
   /* dispatch wrapper function */
   vlib_node_function_t *dispatch_wrapper_fn;
@@ -438,10 +441,74 @@ vlib_last_vectors_per_main_loop (vlib_main_t * vm)
   return vm->internal_node_last_vectors_per_main_loop;
 }
 
+/* Initialise the callback set, clearing the installed flag with it. The
+   worker clone is a byte copy of the first main, so the flag has to be
+   reset here or a worker would start out believing the set is populated. */
+always_inline void
+vlib_node_runtime_perf_callbacks_init (vlib_main_t *vm, clib_spinlock_t *lock)
+{
+  clib_callback_data_init (&vm->vlib_node_runtime_perf_callbacks, lock);
+  vm->vlib_node_runtime_perf_callbacks_installed = 0;
+}
+
+/* Derive vlib_node_runtime_perf_callbacks_installed from the callback set.
+   The flag is true exactly when the set holds a callback, which is
+   vec_len (curr) != 0 || vec_len (next) != 0. Emptiness cannot be read from
+   the pointers: vec_delete keeps the vector, so a removal leaves a
+   zero-length vector behind until the macro's free, and calling that
+   installed would keep the fast path off after the last callback left. */
+always_inline void
+vlib_node_runtime_perf_callbacks_recompute (vlib_main_t *vm)
+{
+  vlib_node_runtime_perf_callback_set_t *set = &vm->vlib_node_runtime_perf_callbacks;
+
+  clib_spinlock_lock_if_init (set->lock);
+  vm->vlib_node_runtime_perf_callbacks_installed =
+    (vec_len (set->curr) != 0 || vec_len (set->next) != 0);
+  clib_spinlock_unlock_if_init (set->lock);
+}
+
+/* Install or remove a callback, keeping the installed flag in step.
+   The flag is raised before the callback is published, so a dispatch never
+   observes the flag clear while the set is being filled. It only drops once
+   the set is genuinely empty; see vlib_node_runtime_perf_callbacks_get. */
+always_inline void
+vlib_node_runtime_perf_callbacks_enable_disable (vlib_main_t *vm,
+						 vlib_node_runtime_perf_callback_fp_t fp,
+						 int enable_disable)
+{
+  if (enable_disable)
+    vm->vlib_node_runtime_perf_callbacks_installed = 1;
+
+  clib_callback_data_enable_disable (&vm->vlib_node_runtime_perf_callbacks, fp, enable_disable);
+  vlib_node_runtime_perf_callbacks_recompute (vm);
+}
+
 always_inline vlib_node_runtime_perf_callback_data_t *
 vlib_node_runtime_perf_callbacks_get (vlib_main_t *vm)
 {
-  return clib_callback_data_check_and_get (&vm->vlib_node_runtime_perf_callbacks);
+  vlib_node_runtime_perf_callback_set_t *set = &vm->vlib_node_runtime_perf_callbacks;
+  vlib_node_runtime_perf_callback_data_t *v;
+
+  /* Unregistered dispatch is the common case: one flag load, no access to
+     the set itself, and the work stays out of line behind the hint. */
+  if (PREDICT_FALSE (vm->vlib_node_runtime_perf_callbacks_installed != 0))
+    {
+      v = clib_callback_data_check_and_get (set);
+
+      /* Promotion just took the last callback out of the set, which is the
+	 only moment the flag can drop. This cannot lose a concurrent install:
+	 an installer raises the flag before publishing and recomputes after,
+	 so if its publish lands after this recompute its own recompute sets
+	 the flag again, and if it landed before, this recompute sees a
+	 non-empty set. */
+      if (PREDICT_FALSE (vec_len (v) == 0))
+	vlib_node_runtime_perf_callbacks_recompute (vm);
+
+      return v;
+    }
+
+  return 0;
 }
 
 always_inline void

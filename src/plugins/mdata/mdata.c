@@ -148,9 +148,7 @@ mdata_enable_disable (mdata_main_t * mmp, int enable_disable)
       if (ovm == 0)
 	continue;
 
-      clib_callback_data_enable_disable (
-	&ovm->vlib_node_runtime_perf_callbacks, mdata_trace_callback,
-	enable_disable);
+      vlib_node_runtime_perf_callbacks_enable_disable (ovm, mdata_trace_callback, enable_disable);
     }
 
   return rv;
