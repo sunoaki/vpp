@@ -329,6 +329,57 @@ teib_entry_del (u32 sw_if_index, const ip_address_t * peer)
   return 0;
 }
 
+/*
+ * An interface that is going away takes its entries with it. A deleted
+ * sw_if_index is handed out to the next interface that needs one, so an entry
+ * that outlived its interface would answer a lookup for a peer on the
+ * interface that took the index over, and the adj fib it installed and the
+ * FIB_SOURCE_ADJ lock it holds on te_peer_fib_index would stay behind with
+ * nothing left to release them.
+ *
+ * The delete runs at the high priority, after the callback at the low one has
+ * moved the interface's binding to the default table and before anything the
+ * entry still needs is gone: the binding move runs teib_walk_table_bind, which
+ * re-homes each adj fib and keeps te_peer_fib_index in step, so
+ * teib_adj_fib_remove still finds the table the adj fib is in.
+ */
+static walk_rc_t
+teib_itf_delete_find (index_t tei, void *arg)
+{
+  ip_address_t **peers = arg;
+
+  vec_add1 (*peers, *teib_entry_get_peer (teib_entry_get (tei)));
+
+  return (WALK_CONTINUE);
+}
+
+static clib_error_t *
+teib_sw_interface_add_del (CLIB_UNUSED (vnet_main_t *vnm), u32 sw_if_index, u32 is_add)
+{
+  ip_address_t *peers = NULL;
+  ip_address_t *peer;
+
+  if (is_add)
+    return (NULL);
+
+  /*
+   * The peers are collected first: teib_entry_del puts the pool element back,
+   * and the walk reads the free bitmap to find its next index.
+   */
+  teib_walk_itf (sw_if_index, teib_itf_delete_find, &peers);
+
+  vec_foreach (peer, peers)
+    {
+      teib_entry_del (sw_if_index, peer);
+    }
+
+  vec_free (peers);
+
+  return (NULL);
+}
+
+VNET_SW_INTERFACE_ADD_DEL_FUNCTION_PRIO (teib_sw_interface_add_del, VNET_ITF_FUNC_PRIORITY_HIGH);
+
 u8 *
 format_teib_entry (u8 * s, va_list * args)
 {
