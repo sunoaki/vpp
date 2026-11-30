@@ -1090,6 +1090,8 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u32 *split_buffers;
+  /* scratch buffer pointers for the indices in split_buffers */
+  vlib_buffer_t **split_bufs;
 } vnet_interface_per_thread_data_t;
 
 typedef u8 *(*vnet_buffer_opquae_formatter_t) (const vlib_buffer_t * b,

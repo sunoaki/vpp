@@ -284,7 +284,7 @@ gso_segment_buffer_inline (vlib_main_t *vm,
 			   vnet_interface_per_thread_data_t *ptd,
 			   vlib_buffer_t *b, int is_l2)
 {
-  vlib_buffer_t **bufs = 0;
+  vlib_buffer_t **bufs;
   u32 n_tx_bytes = 0;
 
   u8 oflags = vnet_buffer (b)->oflags;
@@ -313,10 +313,12 @@ gso_segment_buffer_inline (vlib_main_t *vm,
   if (n_alloc < n_bufs)
     {
       vlib_buffer_free (vm, ptd->split_buffers, n_alloc);
+      vec_reset_length (ptd->split_bufs);
       return 0;
     }
 
-  vec_validate (bufs, n_bufs - 1);
+  vec_validate (ptd->split_bufs, n_bufs - 1);
+  bufs = ptd->split_bufs;
   vlib_get_buffers (vm, ptd->split_buffers, bufs, n_bufs);
 
   tcp_header_t *tcp = (tcp_header_t *) (b->data + l4_hdr_offset);
@@ -385,7 +387,7 @@ gso_segment_buffer_inline (vlib_main_t *vm,
   gso_fixup_segmented_buf (vm, bufs[i], tcp_seq, is_l2, oflags, hdr_sz,
 			   l4_hdr_sz, &c, tcp_flags, 0, NULL);
 
-  vec_free (bufs);
+  vec_reset_length (ptd->split_bufs);
   return n_tx_bytes;
 }
 
