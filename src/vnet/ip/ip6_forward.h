@@ -229,9 +229,6 @@ ip6_lookup_inline (vlib_main_t * vm,
 	      dpo0 = load_balance_get_bucket_i (lb0, 0);
 	    }
 
-	  dpo0 = load_balance_get_bucket_i (lb0,
-					    (vnet_buffer (p0)->ip.flow_hash &
-					     lb0->lb_n_buckets_minus_1));
 	  next0 = dpo0->dpoi_next_node;
 
 	  /* Only process the HBH Option Header if explicitly configured to do so */
