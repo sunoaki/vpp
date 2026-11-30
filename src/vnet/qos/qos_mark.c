@@ -107,6 +107,29 @@ qos_mark_disable (u32 sw_if_index, qos_source_t output_source)
   return (0);
 }
 
+int
+qos_mark_egress_map_in_use (index_t qemi)
+{
+  qos_source_t qs;
+
+  /*
+   * The data-plane looks the map up by pool index, so an interface that is
+   * still marking its packets with this map would read freed memory.
+   */
+  FOR_EACH_QOS_SOURCE (qs)
+  {
+    u32 sw_if_index;
+
+    vec_foreach_index (sw_if_index, qos_mark_configs[qs])
+      {
+	if (qemi == qos_mark_configs[qs][sw_if_index])
+	  return (1);
+      }
+  }
+
+  return (0);
+}
+
 void
 qos_mark_walk (qos_mark_walk_cb_t fn, void *c)
 {
@@ -124,6 +147,25 @@ qos_mark_walk (qos_mark_walk_cb_t fn, void *c)
     }
   }
 }
+
+static clib_error_t *
+qos_mark_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
+{
+  qos_source_t qs;
+
+  if (!is_add)
+    {
+      /*
+       * A deleted interface cannot mark its packets any more. Leaving its map
+       * index behind would keep that map from ever being deleted.
+       */
+      FOR_EACH_QOS_SOURCE (qs) { qos_mark_disable (sw_if_index, qs); }
+    }
+
+  return (NULL);
+}
+
+VNET_SW_INTERFACE_ADD_DEL_FUNCTION (qos_mark_interface_add_del);
 
 static clib_error_t *
 qos_mark_cli (vlib_main_t * vm,

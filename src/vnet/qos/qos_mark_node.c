@@ -8,8 +8,6 @@
 #include <vnet/qos/qos_egress_map.h>
 #include <vnet/qos/qos_mark.h>
 
-extern index_t *qos_mark_configs[QOS_N_SOURCES];
-
 always_inline qos_egress_map_t *
 qos_egress_map_interface (u32 sw_if_index, qos_source_t output_source)
 {
