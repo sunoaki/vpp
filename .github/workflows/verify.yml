@@ -249,14 +249,16 @@ jobs:
           # but that suite is written for the `show errors` report, not for the
           # drop path. threads_cli.c's `show threads` is read by
           # test/asf/test_cli.py as a worker-progress sample and by the
-          # quic_crypto setup, neither a suite written for the file. The rest of
-          # stats/ -- stats.c, provider_mem.c and shared.h -- defines no command
-          # any test module issues; `show statistics hash` of stats/cli.c stays
-          # unexercised even though the file is ruled for the `show statistics
-          # segment` that test/test_stats_client.py asserts, and there is no
-          # test_stats.py for the directory name. Apart from the unix/cli.c
-          # session layer ruled below, the whole of unix/, pci/, dma/, vmbus/,
-          # linux/ and freebsd/ has no test in this tree.
+          # quic_crypto setup, neither a suite written for the file. Of stats/,
+          # provider_mem.c and shared.h stay unnamed: the only test that reads
+          # `/mem/statseg/used` sits in StatsClientTestCase, which the
+          # `@tag_fixme_vpp_debug` decorator skips in the debug image, and
+          # shared.h holds no function body. `show statistics hash` of
+          # stats/cli.c stays unexercised even though the file is ruled for the
+          # `show statistics segment` that test/test_stats_client.py asserts,
+          # and there is no test_stats.py for the directory name. Apart from
+          # the unix/cli.c session layer ruled below, the whole of unix/, pci/,
+          # dma/, vmbus/, linux/ and freebsd/ has no test in this tree.
           suite_file_alias() {
             case "$1" in
               src/vnet/ip/reass/*) printf '%s\n' reassembly ;;
@@ -383,11 +385,18 @@ jobs:
               # it parses `per-node-counters`/`update-interval` through init.c;
               # its heartbeat case asserts the counter collector.c increments,
               # and collector.c formats the node symlinks through
-              # format_vlib_stats_symlink, whose body is in format.c. That class
-              # carries no gcov tag, so it runs in a plain debug build. `show
-              # statistics hash` stays unexercised.
+              # format_vlib_stats_symlink, whose body is in format.c. Its
+              # listing handler calls vlib_stats_segment_lock/-unlock and its
+              # named lookup vlib_stats_find_entry_index, all three defined in
+              # stats.c, and both handlers call vlib_stats_get_segment, whose
+              # static_always_inline body is in stats.h. The class carries no
+              # decorator, unlike StatsClientTestCase, whose
+              # `@tag_fixme_vpp_debug` asfframework implements as a skip when
+              # vpp_tag is vpp_debug, so this one runs in the debug image.
+              # `show statistics hash` stays unexercised.
               src/vlib/stats/cli.c|src/vlib/stats/init.c|\
-                src/vlib/stats/collector.c|src/vlib/stats/format.c)
+                src/vlib/stats/collector.c|src/vlib/stats/format.c|\
+                src/vlib/stats/stats.c|src/vlib/stats/stats.h)
                 printf '%s\n' stats_client
                 ;;
               # The buffer pool inlines of buffer.h are the ones buffer.c
@@ -832,9 +841,13 @@ jobs:
           expect_suite src/vlib/stats/init.c stats_client
           expect_suite src/vlib/stats/collector.c stats_client
           expect_suite src/vlib/stats/format.c stats_client
+          # The three functions the listing and named-lookup handlers call are
+          # defined in stats.c, and stats.h holds the vlib_stats_get_segment
+          # inline both handlers reach, so the pair shares the rule above.
+          expect_suite src/vlib/stats/stats.c stats_client
+          expect_suite src/vlib/stats/stats.h stats_client
           # The files of stats/ that no rule names keep their report, so the
           # directory is not claimed whole by the rule above.
-          expect_vlib_uncovered src/vlib/stats/stats.c
           expect_vlib_uncovered src/vlib/stats/shared.h
           expect_vlib_uncovered src/vlib/stats/provider_mem.c
           expect_vlib_uncovered src/vlib/time.c
