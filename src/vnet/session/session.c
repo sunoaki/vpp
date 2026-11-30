@@ -2122,17 +2122,23 @@ session_manager_main_enable (vlib_main_t *vm,
   session_worker_t *wrk;
   int i;
 
-  if (session_rt_backend_enable_disable (rt_engine_type))
-    return clib_error_return (0, "error on enable backend engine");
-
-  /* We only initialize once and do not de-initialized on disable */
+  /* We only initialize once and do not de-initialized on disable. Disable
+   * unregisters the backend engine, so a repeated enable registers it
+   * again without touching the rest of the state. */
   if (smm->is_initialized)
-    goto done;
+    {
+      if (session_rt_backend_enable_disable (rt_engine_type))
+	return clib_error_return (0, "error on enable backend engine");
+      goto done;
+    }
 
   num_threads = 1 /* main thread */  + vtm->n_threads;
 
   if (num_threads < 1)
-    return clib_error_return (0, "n_thread_stacks not set");
+    {
+      smm->rt_engine_type = RT_BACKEND_ENGINE_DISABLE;
+      return clib_error_return (0, "n_thread_stacks not set");
+    }
 
   /* Allocate cache line aligned worker contexts. The worker event queues
    * are allocated first: their segment has no owner pool to hand it back
@@ -2142,7 +2148,20 @@ session_manager_main_enable (vlib_main_t *vm,
 
   /* Allocate vpp event queues segment and queue */
   if (session_vpp_wrk_mqs_alloc (smm))
-    return clib_error_return (0, "failed to allocate worker event queues");
+    {
+      smm->rt_engine_type = RT_BACKEND_ENGINE_DISABLE;
+      return clib_error_return (0, "failed to allocate worker event queues");
+    }
+
+  /* Register the backend engine only once the worker event queues exist,
+   * so a failed attempt records nothing as enabled and a retry starts from
+   * the same state as the first attempt. */
+  if (session_rt_backend_enable_disable (rt_engine_type))
+    {
+      session_vpp_wrk_mqs_seg_free (smm, vec_len (smm->wrk));
+      smm->rt_engine_type = RT_BACKEND_ENGINE_DISABLE;
+      return clib_error_return (0, "error on enable backend engine");
+    }
 
   clib_spinlock_init (&session_main.pool_realloc_lock);
 
