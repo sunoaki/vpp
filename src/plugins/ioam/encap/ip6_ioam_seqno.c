@@ -13,6 +13,7 @@
 #include <vppinfra/error.h>
 #include <vppinfra/elog.h>
 
+#include <ioam/ioam_option.h>
 #include "ip6_ioam_seqno.h"
 #include "ip6_ioam_e2e.h"
 
@@ -31,13 +32,25 @@ ioam_seqno_encap_handler (vlib_buffer_t *b, ip6_header_t *ip,
   ioam_e2e_option_t * e2e;
   int rv = 0;
   ioam_seqno_data *data;
+  u8 *buffer_end = vlib_buffer_get_current (b) + b->current_length;
 
   /* Bypass seqno processing */
   if (PREDICT_FALSE(opaque_index == 0x7FFFFFFF))
     return rv;
 
-  data = ioam_e2ec_get_seqno_data_from_flow_ctx(opaque_index);
   e2e = (ioam_e2e_option_t *) opt;
+
+  /*
+   * e2e_data is stored into the option, so the declared data length has to
+   * cover the whole fixed-size E2E header first.
+   */
+  if (PREDICT_FALSE (!ioam_option_holds_struct (opt, opt->length, buffer_end, sizeof (*e2e))))
+    {
+      ioam_e2e_stats_increment_counter (IOAM_E2E_TRUNCATED, 1);
+      return (-1);
+    }
+
+  data = ioam_e2ec_get_seqno_data_from_flow_ctx (opaque_index);
   e2e->e2e_hdr.e2e_data = clib_host_to_net_u32(++data->seq_num);
 
   return (rv);
