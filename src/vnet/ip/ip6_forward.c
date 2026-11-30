@@ -1205,14 +1205,30 @@ ip6_tcp_udp_icmp_bad_length (vlib_main_t * vm, vlib_buffer_t * p0)
 
   ip6_hop_by_hop_ext_t *ext_hdr = (ip6_hop_by_hop_ext_t *) data_this_buffer;
 
-  /* validate really icmp6 next */
-
-  if (!(ext_hdr->next_hdr == IP_PROTOCOL_ICMP6)
-      || (ext_hdr->next_hdr == IP_PROTOCOL_UDP))
+  /*
+   * A hop-by-hop header names the protocol it transports; any other packet
+   * names it in the IPv6 header, and the bytes behind that header are the
+   * transport header rather than a next header field.
+   */
+  u8 protocol = ip0->protocol;
+  if (protocol == IP_PROTOCOL_IP6_HOP_BY_HOP_OPTIONS)
+    protocol = ext_hdr->next_hdr;
+  else if (protocol != IP_PROTOCOL_UDP)
     return 0;
 
-
   payload_length_host_byte_order = clib_net_to_host_u16 (ip0->payload_length);
+
+  /*
+   * Only a chain shorter than the length the IPv6 header claims is malformed:
+   * bytes past payload_length are trailing data the receiver ignores, so they
+   * do not make the packet bad.
+   */
+  if (protocol == IP_PROTOCOL_UDP)
+    return vlib_buffer_length_in_chain (vm, p0) < headers_size + payload_length_host_byte_order;
+
+  if (protocol != IP_PROTOCOL_ICMP6)
+    return 0;
+
   n_bytes_left = n_this_buffer = payload_length_host_byte_order;
 
 
