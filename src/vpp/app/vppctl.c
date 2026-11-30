@@ -35,8 +35,17 @@ static char *socket_file_locations[] = {
   "./cli.sock",
 };
 
+/* longest IAC sequence held over from one recv to the next; VPP only emits a
+ * short TTYPE or NAWS subnegotiation, so a longer tail is malformed */
+#define TELNET_PENDING_MAX 64
+
 volatile int window_resized = 0;
 struct termios orig_tio;
+
+/* bytes of an IAC sequence cut short by the end of a recv; replayed before
+ * the data of the next recv so a split negotiation still completes */
+static unsigned char telnet_pending[TELNET_PENDING_MAX];
+static int telnet_pending_len = 0;
 
 static void
 send_ttype (int sock_fd, int is_interactive)
@@ -52,11 +61,18 @@ send_ttype (int sock_fd, int is_interactive)
   if (term == NULL)
     term = "dumb";
 
+  /* 4 header bytes plus IAC SE and the terminating NUL; a longer terminal
+   * type is cut short so the subnegotiation terminator still fits */
+  int term_max = (int) sizeof (buf) - 7;
   int len = snprintf (buf, sizeof (buf),
 		      "%c%c%c"
-		      "%c%s"
+		      "%c%.*s"
 		      "%c%c",
-		      IAC, SB, TELOPT_TTYPE, 0, term, IAC, SE);
+		      IAC, SB, TELOPT_TTYPE, 0, term_max, term, IAC, SE);
+  /* snprintf returns the length the untruncated string would need; only the
+   * bytes actually stored in buf may be sent */
+  if (len > (int) sizeof (buf) - 1)
+    len = (int) sizeof (buf) - 1;
   if (send (sock_fd, buf, len, 0) < 0)
     {
       perror ("send_ttype");
@@ -107,6 +123,7 @@ process_input (int sock_fd, unsigned char *rx_buf, int rx_buf_len,
 {
   int i = 0;
   int j = 0;
+  int keep = 0; /* bytes of a truncated IAC sequence at the tail */
 
   while (i < rx_buf_len)
     {
@@ -114,25 +131,39 @@ process_input (int sock_fd, unsigned char *rx_buf, int rx_buf_len,
 	{
 	  /* a truncated IAC negotiation needs 2 bytes past i; don't overrun */
 	  if (i + 2 >= rx_buf_len)
-	    break;
+	    {
+	      keep = rx_buf_len - i;
+	      break;
+	    }
 	  if (rx_buf[i + 1] == SB)
 	    {
 	      char opt = rx_buf[i + 2];
+	      int start = i;
+
 	      i += 3;
 #if DEBUG
 	      if (i < rx_buf_len && rx_buf[i] != IAC)
 		{
 		  fprintf (stderr, "SB ");
 		}
-	      while (i < rx_buf_len && rx_buf[i] != IAC)
-		fprintf (stderr, "%02x ", rx_buf[i++]);
-	      fprintf (stderr, "\n");
-#else
+#endif
 	      while (i < rx_buf_len && rx_buf[i] != IAC)
 		{
+#if DEBUG
+		  fprintf (stderr, "%02x ", rx_buf[i]);
+#endif
 		  i++;
 		}
+#if DEBUG
+	      fprintf (stderr, "\n");
 #endif
+	      /* without the closing IAC SE the subnegotiation is split across
+	       * recv boundaries; keep it for the next call */
+	      if (i + 1 >= rx_buf_len)
+		{
+		  keep = rx_buf_len - start;
+		  break;
+		}
 	      i += 2;
 	      if (opt == TELOPT_TTYPE)
 		{
@@ -158,6 +189,14 @@ process_input (int sock_fd, unsigned char *rx_buf, int rx_buf_len,
 	  i++;
 	  j++;
 	}
+    }
+
+  if (keep > TELNET_PENDING_MAX)
+    keep = 0; /* malformed; drop it instead of growing unbounded */
+  if (keep)
+    {
+      memcpy (telnet_pending, rx_buf + rx_buf_len - keep, keep);
+      telnet_pending_len = keep;
     }
   return j;
 }
@@ -402,14 +441,41 @@ main (int argc, char *argv[])
 	    }
 	  else if (n < 0)
 	    fprintf (stderr, "read rv=%d", n);
-	  else /* EOF */
-	    do_quit = 1;
+	  else
+	    {
+	      /* EOF leaves stdin level-triggered readable forever; drop it from
+	       * the epoll set so epoll_wait cannot spin on it. ENOENT means the
+	       * EPERM path above never registered stdin, so there is nothing to
+	       * remove. A tty that reached EOF is gone, and VPP sends it no NUL
+	       * acknowledgement to drive the quit gate, so leave now; a pipe may
+	       * still have command output to drain, so keep the ack-gated quit. */
+	      if (epoll_ctl (efd, EPOLL_CTL_DEL, STDIN_FILENO, 0) != 0 && errno != ENOENT)
+		{
+		  error = errno;
+		  perror ("epoll_ctl del stdin");
+		  goto done;
+		}
+	      if (is_interactive)
+		break;
+	      do_quit = 1;
+	    }
 	}
       else if (event.data.fd == sock_fd)
 	{
-	  unsigned char rx_buf[100];
+	  unsigned char rx_buf[256];
+	  int rx_len = telnet_pending_len;
+	  int nread;
+
 	  memset (rx_buf, 0, sizeof (rx_buf));
-	  int nread = recv (sock_fd, rx_buf, sizeof (rx_buf), 0);
+
+	  /* replay the tail of an IAC sequence split by the previous recv */
+	  if (rx_len)
+	    {
+	      memcpy (rx_buf, telnet_pending, rx_len);
+	      telnet_pending_len = 0;
+	    }
+
+	  nread = recv (sock_fd, rx_buf + rx_len, sizeof (rx_buf) - rx_len, 0);
 
 	  if (nread < 0)
 	    error = errno;
@@ -418,6 +484,8 @@ main (int argc, char *argv[])
 
 	  if (nread == 0)
 	    break;
+
+	  nread += rx_len;
 
 	  int len = process_input (sock_fd, rx_buf, nread, is_interactive,
 				   &sent_ttype);
@@ -450,18 +518,6 @@ main (int argc, char *argv[])
 		}
 	    }
 
-	  if (do_quit && do_quit < acked)
-	    {
-	      /* Ask the other end to close the connection */
-	      char quit_str[] = "quit\n";
-	      int n = write (sock_fd, quit_str, strlen (quit_str));
-	      if (n < strlen (quit_str))
-		{
-		  error = errno;
-		  perror ("write quit");
-		}
-	      do_quit = 0;
-	    }
 	  if (cmd && sent_ttype && !sent_cmd)
 	    {
 	      /* We wait until after the TELNET TTYPE option has been sent.
@@ -478,6 +534,19 @@ main (int argc, char *argv[])
 		  goto done;
 		}
 	      do_quit = acked;	/* quit after the next response */
+	    }
+
+	  if (do_quit && do_quit < acked)
+	    {
+	      /* Ask the other end to close the connection */
+	      char quit_str[] = "quit\n";
+	      int n_quit = write (sock_fd, quit_str, strlen (quit_str));
+	      if (n_quit < strlen (quit_str))
+		{
+		  error = errno;
+		  perror ("write quit");
+		}
+	      do_quit = 0;
 	    }
 	}
       else
