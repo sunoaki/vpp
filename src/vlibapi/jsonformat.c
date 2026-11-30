@@ -29,43 +29,80 @@ foreach_type_fromjson
     return 0;
 }
 
-int vl_api_u8_string_fromjson(cJSON *o, u8 *s, int len)
+int
+vl_api_u8_string_fromjson (cJSON *o, u8 *s, int len)
 {
-    unformat_input_t input;
-    char *p = cJSON_GetStringValue(o);
-    unformat_init_string (&input, p, strlen(p));
-    if (!unformat (&input, "0x%U", unformat_hex_string, s))
+  unformat_input_t input;
+  u8 *hex = 0;
+  char *p = cJSON_GetStringValue (o);
+
+  if (!p)
+    return -1;
+  unformat_init_string (&input, p, strlen (p));
+  if (!unformat (&input, "0x%U", unformat_hex_string, &hex))
+    return -1;
+  if (len < 0 || vec_len (hex) > (uword) len)
+    {
+      vec_free (hex);
       return -1;
-    return 0;
+    }
+  memcpy (s, hex, vec_len (hex));
+  vec_free (hex);
+  return 0;
 }
 
 u8 *
-u8string_fromjson(cJSON *o, char *fieldname)
+u8string_fromjson (cJSON *o, char *fieldname)
 {
-    u8 *s = 0;
-    unformat_input_t input;
-    cJSON *item = cJSON_GetObjectItem(o, fieldname);
-    if (!item) {
-        printf("Illegal JSON, no such fieldname %s\n", fieldname);
-        return 0;
+  u8 *s = 0;
+  unformat_input_t input;
+  cJSON *item = cJSON_GetObjectItem (o, fieldname);
+
+  if (!item)
+    {
+      printf ("Illegal JSON, no such fieldname %s\n", fieldname);
+      return 0;
     }
 
-    char *p = cJSON_GetStringValue(item);
-    unformat_init_string (&input, p, strlen(p));
-    if (!unformat (&input, "0x%U", unformat_hex_string, &s))
-      return 0;
-    return s;
+  char *p = cJSON_GetStringValue (item);
+  if (!p)
+    return 0;
+  unformat_init_string (&input, p, strlen (p));
+  if (!unformat (&input, "0x%U", unformat_hex_string, &s))
+    return 0;
+  return s;
+}
+
+/* Unbounded: copies vec_len (s) bytes into data with no capacity check. Kept
+   for out-of-tree callers only; in-tree callers must use the bounded variant
+   below. */
+int
+u8string_fromjson2 (cJSON *o, char *fieldname, u8 *data)
+{
+  u8 *s = u8string_fromjson (o, fieldname);
+
+  if (!s)
+    return -1;
+  memcpy (data, s, vec_len (s));
+  vec_free (s);
+  return 0;
 }
 
 int
-u8string_fromjson2(cJSON *o, char *fieldname, u8 *data)
+u8string_fromjson2_len (cJSON *o, char *fieldname, u8 *data, u32 data_len)
 {
-    u8 *s = u8string_fromjson(o, fieldname);
-    if (!s)
+  u8 *s = u8string_fromjson (o, fieldname);
+
+  if (!s)
+    return -1;
+  if (vec_len (s) > data_len)
+    {
+      vec_free (s);
       return -1;
-    memcpy(data, s, vec_len(s));
-    vec_free(s);
-    return 0;
+    }
+  memcpy (data, s, vec_len (s));
+  vec_free (s);
+  return 0;
 }
 
 /* Parse an IP4 address %d.%d.%d.%d. */
@@ -404,6 +441,8 @@ vl_api_mac_address_t_fromjson (void **mp, int *len, cJSON *o,
   unformat_input_t input;
 
   char *p = cJSON_GetStringValue(o);
+  if (!p)
+    return -1;
   unformat_init_string (&input, p, strlen(p));
   if (!unformat (&input, "%U", unformat_mac_address, a))
     return -1;

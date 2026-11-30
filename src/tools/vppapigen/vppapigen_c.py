@@ -512,9 +512,8 @@ class FromJSON:
                 write("    vec_free(s);\n")
             else:
                 write(
-                    '    if (u8string_fromjson2(o, "{n}", a->{n}) < 0) goto error;\n'.format(
-                        n=o.fieldname
-                    )
+                    '    if (u8string_fromjson2_len(o, "{n}", a->{n}, '
+                    "sizeof(a->{n})) < 0) goto error;\n".format(n=o.fieldname)
                 )
             return
 
@@ -695,9 +694,8 @@ class FromJSON:
                     "Error in processing type {} for {}".format(t.fieldtype, o.name)
                 )
             write(
-                "    vl_api_u8_string_fromjson(o, (u8 *)a, {});\n".format(
-                    o.alias["length"]
-                )
+                "    if (vl_api_u8_string_fromjson(o, (u8 *)a, {}) < 0) "
+                "return -1;\n".format(o.alias["length"])
             )
         else:
             write("    vl_api_{t}_fromjson(o, ({t} *)a);\n".format(t=t.fieldtype))
