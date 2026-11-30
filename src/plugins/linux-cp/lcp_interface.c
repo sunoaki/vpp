@@ -285,6 +285,7 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
       (ns && default_ns && clib_strcmp ((char *) ns, (char *) default_ns) == 0))
     {
       hash_set (lip_db_by_vif, host_index, lipi);
+      lip->lip_flags |= LIP_FLAG_IN_VIF_DB;
     }
 
   lip->lip_host_sw_if_index = host_sw_if_index;
@@ -339,7 +340,12 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
     }
   else
     {
-      if (hash_elts (lip_db_by_vif) == 1)
+      /*
+       * The punt-l3 feature is global, so it is enabled by the pair that
+       * finds the vif map empty after its own insert. A pair that was not
+       * inserted (non-default namespace) must not speak for the map.
+       */
+      if ((lip->lip_flags & LIP_FLAG_IN_VIF_DB) && hash_elts (lip_db_by_vif) == 1)
 	{
 	  vnet_feature_enable_disable ("ip4-punt", "linux-cp-punt-l3", 0, 1,
 				       NULL, 0);
@@ -465,6 +471,8 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
   lcp_itf_pair_t *lip;
   u32 lipi;
   lcp_itf_pair_vft_t *vft;
+  uword *entry;
+  u8 owns_vif_db_entry;
 
   lipi = lcp_itf_pair_find_by_phy (phy_sw_if_index);
 
@@ -472,6 +480,15 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
     return VNET_API_ERROR_INVALID_SW_IF_INDEX;
 
   lip = lcp_itf_pair_get (lipi);
+
+  /*
+   * The pair is a member of the vif map only if it was inserted there and
+   * nothing has taken its key over since. Another pair can claim the key
+   * while this one is being released, so the stored index is checked as
+   * well as the flag.
+   */
+  entry = hash_get (lip_db_by_vif, lip->lip_vif_index);
+  owns_vif_db_entry = (lip->lip_flags & LIP_FLAG_IN_VIF_DB) && entry && entry[0] == lipi;
 
   LCP_ITF_PAIR_NOTICE (
     "pair_del: host:%U phy:%U host_if:%v vif:%d ns:%v",
@@ -506,7 +523,13 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
     }
   else
     {
-      if (hash_elts (lip_db_by_vif) == 1)
+      /*
+       * Disable the feature only when this pair is the entry the vif map
+       * holds. A pair from another namespace was never inserted and may
+       * share its ifindex with an unrelated member, so it must not speak
+       * for a map it is not part of.
+       */
+      if (owns_vif_db_entry && hash_elts (lip_db_by_vif) == 1)
 	{
 	  vnet_feature_enable_disable ("ip4-punt", "linux-cp-punt-l3", 0, 0,
 				       NULL, 0);
@@ -516,7 +539,9 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
     }
   lip_db_by_phy[phy_sw_if_index] = INDEX_INVALID;
   lip_db_by_host[lip->lip_host_sw_if_index] = INDEX_INVALID;
-  hash_unset (lip_db_by_vif, lip->lip_vif_index);
+
+  if (owns_vif_db_entry)
+    hash_unset (lip_db_by_vif, lip->lip_vif_index);
 
   vec_free (lip->lip_host_name);
   vec_free (lip->lip_namespace);
