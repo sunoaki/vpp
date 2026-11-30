@@ -12,7 +12,13 @@ from config import config
 from framework import VppTestCase
 from asfframework import VppTestRunner
 from vpp_gre_interface import VppGreInterface
-from vpp_ip_route import VppIpRoute, VppIpTable, VppRoutePath, find_route
+from vpp_ip_route import (
+    VppIpInterfaceAddress,
+    VppIpRoute,
+    VppIpTable,
+    VppRoutePath,
+    find_route,
+)
 from vpp_papi import VppEnum
 from vpp_teib import VppTeib
 
@@ -354,15 +360,19 @@ class TestGreTeib(VppTestCase):
         The last subTest repeats this with an IPv6 link-local peer, the branch
         teib_adj_fib_remove sends through ip6_ll_table_entry_delete rather than
         fib_table_entry_path_remove. Its entry is in the tunnel's own
-        link-local table, which ip6_link_interface_add_del tears down at the
-        low priority for the interface's own /128; that delete only unlocks
-        the table when its FIB_SOURCE_IP6_ND count reaches zero, so the peer's
-        /128 is what keeps the table alive until the high-priority callback
-        removes the entry. That branch had no coverage: the suites that do use
-        a link-local peer remove it while the tunnel is still there. The peer
-        is created through make_peer like the others, so its next hop is the
-        pg0 remote address of its own family and the peer address is what puts
-        this entry in the link-local path.
+        link-local table, and the tunnel is given its own fe80::/128 before
+        the peer, so the table holds two FIB_SOURCE_IP6_ND entries to begin
+        with. ip6_link_interface_add_del removes the interface's own /128 at
+        the low priority, and the table is unlocked only when the count
+        reaches zero, so the peer's /128 is what keeps the table alive until
+        the high-priority callback removes the entry and takes the count from
+        1 to 0. Without the interface's own address that removal would be the
+        high-priority delete's very first entry, and no low-priority teardown
+        would run on the table at all. That branch had no coverage: the suites
+        that use a link-local peer remove it while the tunnel is still there.
+        The peer is created through make_peer like the others, so its next hop
+        is the pg0 remote address of its own family and the peer address is
+        what puts this entry in the link-local path.
         """
         cases = [
             (False, "198.19.0.6"),
@@ -375,9 +385,15 @@ class TestGreTeib(VppTestCase):
                 try:
                     tunnel = self.make_tunnel(is_ip6, 0x12345678, multipoint=True)
                     self.bind_to_table(tunnel, is_ip6, 1)
+                    link_local = peer.startswith("fe80:")
+                    if link_local:
+                        address = VppIpInterfaceAddress(self, tunnel, "fe80:1::1", 128)
+                        address.add_vpp_config()
+                        # the tunnel delete below takes the address with the
+                        # interface, so there is nothing for teardown to remove
+                        self.registry.unregister(address.object_id(), self.logger)
                     self.make_peer(tunnel, is_ip6, peer)
                     self.assertEqual(self.teib_peers_on(tunnel.sw_if_index), [peer])
-                    link_local = peer.startswith("fe80:")
                     if not link_local:
                         self.assertTrue(self.peer_has_adj_fib(is_ip6, 1, peer, tunnel))
                         self.assertFalse(self.peer_has_adj_fib(is_ip6, 0, peer, tunnel))
