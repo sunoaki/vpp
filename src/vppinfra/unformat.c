@@ -673,13 +673,15 @@ done:
       goto error;
 
     f_values[0] = values[0];
-    if (signs[0])
-      f_values[0] = -f_values[0];
 
     f_values[1] = values[1];
     f_values[1] = times_power_of_ten (f_values[1], -n_digits[1]);
 
     f_values[0] += f_values[1];
+
+    /* The leading sign covers the whole number, fraction included. */
+    if (signs[0])
+      f_values[0] = -f_values[0];
 
     expon = values[2];
     if (signs[1])

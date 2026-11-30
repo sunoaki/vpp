@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 
+import re
 import unittest
 
 from asfframework import VppAsfTestCase, VppTestRunner
+
+QUOTA_RE = re.compile(r"FIB Walk Quota = (-?[0-9.]+)usec:")
 
 
 class TestString(VppAsfTestCase):
@@ -53,6 +56,35 @@ class TestString(VppAsfTestCase):
             if error.find("failed") != -1:
                 self.logger.critical("FAILURE in the " + name + " test")
                 self.assertNotIn("failed", error)
+
+    def get_fib_walk_quota_usec(self):
+        match = QUOTA_RE.search(self.vapi.cli("show fib walk"))
+        self.assertIsNotNone(match, "show fib walk did not report a quota")
+        return match.group(1)
+
+    def test_unformat_float_sign(self):
+        """Signed unformat of a float covers the fraction and the exponent"""
+        original_usec = self.get_fib_walk_quota_usec()
+
+        cases = [
+            ("-0.5", "-500000.00"),
+            ("-.5", "-500000.00"),
+            ("-1.5e-1", "-150000.00"),
+            ("-2", "-2000000.00"),
+            ("0.5", "500000.00"),
+            ("1e-3", "1000.00"),
+        ]
+
+        try:
+            for spelling, expected in cases:
+                self.vapi.cli("set fib walk quota " + spelling)
+                self.assertEqual(
+                    self.get_fib_walk_quota_usec(),
+                    expected,
+                    "quota parsed from %r" % spelling,
+                )
+        finally:
+            self.vapi.cli("set fib walk quota %.9f" % (float(original_usec) / 1e6))
 
 
 if __name__ == "__main__":
