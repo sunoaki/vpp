@@ -387,7 +387,9 @@ mpls_frag (vlib_main_t * vm,
             mpls_frag_next_t next0;
             u32 pi0, adj_index0;
             ip_frag_error_t error0 = IP_FRAG_ERROR_NONE;
-	    i16 encap_size, mtu;
+	    i16 encap_size;
+	    i32 mtu;
+	    u16 l3_hdr_size;
 	    u8 is_ip4;
 
 	    pi0 = to_next[0] = from[0];
@@ -403,8 +405,18 @@ mpls_frag (vlib_main_t * vm,
 	    encap_size = vnet_buffer (p0)->l3_hdr_offset - p0->current_data;
 	    mtu = adj0->rewrite_header.max_l3_packet_bytes - encap_size;
 
+	    /*
+	     * A stack deeper than the adjacency MTU cannot hold an IP header,
+	     * so there is nothing to fragment. The fragment functions take the
+	     * per-packet MTU as a u16, which would turn the negative result of
+	     * the subtraction into a value near 65535, so reject it here.
+	     */
+	    l3_hdr_size = is_ip4 ? sizeof (ip4_header_t) : sizeof (ip6_header_t);
+
 	    /* IP fragmentation */
-	    if (is_ip4)
+	    if (PREDICT_FALSE (mtu < l3_hdr_size))
+	      error0 = IP_FRAG_ERROR_CANT_FRAGMENT_HEADER;
+	    else if (is_ip4)
 	      error0 = ip4_frag_do_fragment (vm, pi0, mtu, encap_size, &frags);
 	    else
 	      {
@@ -424,7 +436,7 @@ mpls_frag (vlib_main_t * vm,
 	      {
 		mpls_frag_trace_t *tr =
 		  vlib_add_trace (vm, node, p0, sizeof (*tr));
-		tr->mtu = mtu;
+		tr->mtu = clib_max (mtu, 0);
 		tr->pkt_size = vlib_buffer_length_in_chain (vm, p0);
 	      }
 
