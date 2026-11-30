@@ -5,6 +5,7 @@
 #include <vnet/fib/ip6_fib.h>
 #include <vnet/dpo/load_balance.h>
 #include <vnet/l2/feat_bitmap.h>
+#include <vnet/feature/feature.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/srv6/sr.h>
 #include <vnet/srv6/sr_pt.h>
@@ -16,6 +17,14 @@
  * sr_pt_iface configured, so no behavior was applied to the packet.
  */
 #define PT_BEHAVIOR_NONE 3
+
+/* interface-output is the only next this node registers: the feature config
+   appends the rest of the ip6-output arc as further next slots. */
+typedef enum
+{
+  SR_PT_NEXT_INTERFACE_OUTPUT,
+  SR_PT_N_NEXT,
+} sr_pt_next_t;
 
 typedef struct
 {
@@ -127,7 +136,7 @@ VLIB_NODE_FN (sr_pt_node)
 	  u32 bi0;
 	  u32 iface;
 	  vlib_buffer_t *b0;
-	  u32 next0 = 0;
+	  u32 next0;
 	  ethernet_header_t *en0;
 	  ip6_header_t *ip0 = 0;
 	  sr_pt_iface_t *ls;
@@ -139,6 +148,11 @@ VLIB_NODE_FN (sr_pt_node)
 	  n_left_to_next -= 1;
 
 	  b0 = vlib_get_buffer (vm, bi0);
+
+	  /* Continue along the ip6-output arc, which ends at interface-output
+	     when pt is its last feature on this interface. */
+	  vnet_feature_next (&next0, b0);
+
 	  iface = vnet_buffer (b0)->sw_if_index[VLIB_TX];
 	  ls = sr_pt_find_iface (iface);
 	  if (ls)
@@ -184,8 +198,8 @@ VLIB_REGISTER_NODE (sr_pt_node) = {
   .format_trace = format_pt_trace,
   .type = VLIB_NODE_TYPE_INTERNAL,
   .n_errors = 0,
-  .n_next_nodes = 1,
-  .next_nodes = { [0] = "interface-output" },
+  .n_next_nodes = SR_PT_N_NEXT,
+  .next_nodes = { [SR_PT_NEXT_INTERFACE_OUTPUT] = "interface-output" },
 };
 
 VNET_FEATURE_INIT (sr_pt_node, static) = {
