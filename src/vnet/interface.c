@@ -579,6 +579,8 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
   clib_error_t *error;
   vnet_hw_interface_t *hi;
   vnet_device_class_t *dev_class;
+  vnet_subif_add_del_function_t *subif_add_del_function;
+  u32 subif_hw_if_index;
 
   if (template->sub.eth.flags.two_tags == 1
       && template->sub.eth.flags.exact_match == 1
@@ -594,12 +596,15 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
   hi = vnet_get_sup_hw_interface (vnm, template->sup_sw_if_index);
   dev_class = vnet_get_device_class (vnm, hi->dev_class_index);
 
-  if (template->type == VNET_SW_INTERFACE_TYPE_SUB &&
-      dev_class->subif_add_del_function)
+  /* Copied before the callbacks below run: plugin code can resize both the
+   * device class vector and the hardware interface pool. */
+  subif_add_del_function = dev_class->subif_add_del_function;
+  subif_hw_if_index = hi->hw_if_index;
+
+  if (template->type == VNET_SW_INTERFACE_TYPE_SUB && subif_add_del_function)
     {
-      error = dev_class->subif_add_del_function (vnm, hi->hw_if_index,
-						 (struct vnet_sw_interface_t
-						  *) template, 1);
+      error =
+	subif_add_del_function (vnm, subif_hw_if_index, (struct vnet_sw_interface_t *) template, 1);
       if (error)
 	return error;
     }
@@ -615,6 +620,19 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
       log_err ("create_sw_interface: set flags failed\n  %U",
 	       format_clib_error, error);
       call_sw_interface_add_del_callbacks (vnm, *sw_if_index, 0);
+
+      /* undo the sub-interface programming done above */
+      if (template->type == VNET_SW_INTERFACE_TYPE_SUB && subif_add_del_function)
+	{
+	  clib_error_t *del_error = subif_add_del_function (
+	    vnm, subif_hw_if_index, (struct vnet_sw_interface_t *) template, 0);
+	  if (del_error)
+	    {
+	      del_error = clib_error_return (del_error, "sub-interface rollback failed");
+	      clib_error_report (del_error);
+	    }
+	}
+
       vnet_sw_interface_t *sw =
 	pool_elt_at_index (im->sw_interfaces, *sw_if_index);
       pool_put (im->sw_interfaces, sw);
