@@ -154,6 +154,12 @@ punt_socket_register_l4 (vlib_main_t * vm,
 	  0, "only UDP or ICMP6 protocol (%d, %d) is supported, got %d",
 	  IP_PROTOCOL_UDP, IP_PROTOCOL_ICMP6, protocol);
 
+      /* The ICMP6 type is a single byte on the wire and is used to index
+       * the icmp6 dispatch table, so reject any value that does not fit. */
+      if (port > CLIB_U8_MAX)
+	return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+				       "ICMP6 type %u out of range", port);
+
       node_index = icmp6_punt_socket_node.index;
       icmp6_register_type (vm, port, node_index);
       break;
@@ -553,6 +559,7 @@ punt_socket_register_cmd (vlib_main_t * vm,
   unformat_input_t line_input, *input = &line_input;
   u8 *socket_name = 0;
   clib_error_t *error = NULL;
+  u32 port;
   punt_reg_t pr = {
     .punt = {
       .l4 = {
@@ -577,8 +584,8 @@ punt_socket_register_cmd (vlib_main_t * vm,
 	pr.punt.l4.protocol = IP_PROTOCOL_UDP;
       else if (unformat (input, "tcp"))
 	pr.punt.l4.protocol = IP_PROTOCOL_TCP;
-      else if (unformat (input, "%d", &pr.punt.l4.port))
-	;
+      else if (unformat (input, "%d", &port))
+	pr.punt.l4.port = port;
       else if (unformat (input, "all"))
 	pr.punt.l4.port = ~0;
       else if (unformat (input, "socket %s", &socket_name))
@@ -625,6 +632,7 @@ punt_socket_deregister_cmd (vlib_main_t * vm,
 {
   unformat_input_t line_input, *input = &line_input;
   clib_error_t *error = NULL;
+  u32 port;
   punt_reg_t pr = {
     .punt = {
       .l4 = {
@@ -649,8 +657,8 @@ punt_socket_deregister_cmd (vlib_main_t * vm,
 	pr.punt.l4.protocol = IP_PROTOCOL_UDP;
       else if (unformat (input, "tcp"))
 	pr.punt.l4.protocol = IP_PROTOCOL_TCP;
-      else if (unformat (input, "%d", &pr.punt.l4.port))
-	;
+      else if (unformat (input, "%d", &port))
+	pr.punt.l4.port = port;
       else if (unformat (input, "all"))
 	pr.punt.l4.port = ~0;
       else if (unformat (input, "reason %U", unformat_punt_reason,

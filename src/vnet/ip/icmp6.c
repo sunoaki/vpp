@@ -542,7 +542,14 @@ icmp6_register_type (vlib_main_t * vm, icmp6_type_t type, u32 node_index)
 {
   icmp6_main_t *im = &icmp6_main;
 
-  ASSERT ((int) type < ARRAY_LEN (im->input_next_index_by_type));
+  /* The type indexes input_next_index_by_type; an ASSERT alone is compiled
+   * out of release builds, leaving the index unchecked. */
+  if ((u32) type >= ARRAY_LEN (im->input_next_index_by_type))
+    {
+      clib_warning ("invalid ICMP6 type %u", (u32) type);
+      return;
+    }
+
   im->input_next_index_by_type[type]
     = vlib_node_add_next (vm, ip6_icmp_input_node.index, node_index);
 }
