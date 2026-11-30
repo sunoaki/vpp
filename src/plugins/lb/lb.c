@@ -1096,10 +1096,10 @@ lb_vip_del_adjacency (lb_main_t *lbm, lb_vip_t *vip)
 }
 
 static bool
-lb_vip_add_is_nodeport (const lb_vip_add_args_t *args)
+lb_vip_is_nodeport (lb_vip_type_t type, u16 port, u8 srv_type)
 {
-  return ((args->type == LB_VIP_TYPE_IP4_NAT4 || args->type == LB_VIP_TYPE_IP6_NAT6) &&
-	  args->port != 0 && args->encap_args.srv_type == LB_SRV_TYPE_NODEPORT);
+  return ((type == LB_VIP_TYPE_IP4_NAT4 || type == LB_VIP_TYPE_IP6_NAT6) && port != 0 &&
+	  srv_type == LB_SRV_TYPE_NODEPORT);
 }
 
 int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
@@ -1179,8 +1179,8 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
    * partial VIP is not sound for per-port VIPs, where lb_vip_add_adjacency
    * shares the vip_prefix_index of a sibling port VIP instead of installing
    * its own FIB entry. */
-  u32 nodeport_key = 0;
-  if (lb_vip_add_is_nodeport (&args))
+  u16 nodeport_key = 0;
+  if (lb_vip_is_nodeport (args.type, args.port, args.encap_args.srv_type))
     {
       nodeport_key = clib_host_to_net_u16 (args.port);
       if (hash_get_mem (lbm->vip_index_by_nodeport, &nodeport_key))
@@ -1243,10 +1243,10 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
   //Create adjacency to direct traffic
   lb_vip_add_adjacency(lbm, vip, &vip_prefix_index);
 
-  if (lb_vip_add_is_nodeport (&args))
+  if (lb_vip_is_nodeport (args.type, args.port, args.encap_args.srv_type))
     {
       //Create maping from nodeport to vip_index
-      hash_set_mem (lbm->vip_index_by_nodeport, &nodeport_key, vip - lbm->vips);
+      hash_set_mem_alloc (&lbm->vip_index_by_nodeport, &nodeport_key, vip - lbm->vips);
 
       /* receive packets destined to NodeIP:NodePort */
       udp_register_dst_port (vm, args.port, lb4_nodeport_node.index, 1);
@@ -1263,6 +1263,24 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
 
   lb_put_writer_lock();
   return 0;
+}
+
+/**
+ * Remove the nodeport key owned by this VIP.
+ *
+ * lb_garbage_collection recycles the VIP pool slot only after lb_vip_del has
+ * cleared LB_VIP_FLAGS_USED, so removing the key here keeps it from outliving
+ * the slot it points at. The key is allocated by lb_vip_add.
+ */
+static void
+lb_vip_del_nodeport (lb_main_t *lbm, lb_vip_t *vip)
+{
+  u16 nodeport_key;
+
+  CLIB_SPINLOCK_ASSERT_LOCKED (&lbm->writer_lock);
+
+  nodeport_key = clib_host_to_net_u16 (vip->port);
+  hash_unset_mem_free (&lbm->vip_index_by_nodeport, &nodeport_key);
 }
 
 int lb_vip_del(u32 vip_index)
@@ -1307,6 +1325,9 @@ int lb_vip_del(u32 vip_index)
     {
       rv = lb_vip_del_port_filter(lbm, vip);
     }
+
+  if (lb_vip_is_nodeport (vip->type, vip->port, vip->encap_args.srv_type))
+    lb_vip_del_nodeport (lbm, vip);
 
   //Set the VIP as unused
   vip->flags &= ~LB_VIP_FLAGS_USED;
