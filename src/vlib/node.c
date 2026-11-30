@@ -724,6 +724,19 @@ vlib_node_get_nodes (vlib_main_t * vm, u32 max_threads, int include_stats,
 
   threads_to_serialize = clib_min (max_threads, vec_len (stat_vms));
 
+  /*
+   * max_threads is a thread count, so 0 means "serialize no threads".
+   * Decrementing a zero count would wrap to ~0 and size the vector for
+   * 2^32 pointers (tens of GB), failing the allocation.
+   */
+  if (threads_to_serialize == 0)
+    {
+      vec_reset_length (node_dups);
+      *node_dupsp = node_dups;
+      *stat_vmsp = stat_vms;
+      return;
+    }
+
   vec_validate (node_dups, threads_to_serialize - 1);
 
   /*
