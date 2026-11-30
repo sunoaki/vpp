@@ -194,6 +194,12 @@ jobs:
             case "$1" in
               ip-neighbor) printf '%s\n' neighbor ;;
               mfib) printf '%s\n' ip_mcast ;;
+              # The directory is bonding and the module that drives it is
+              # test/test_bond.py: that suite creates the bond through the
+              # `create bond`/`bond add`/`bond del`/`show bond` commands of
+              # bonding/cli.c, sets members through bond_api.c, and passes
+              # traffic through the bond node of node.c.
+              bonding) printf '%s\n' bond ;;
             esac
           }
 
@@ -237,23 +243,19 @@ jobs:
           # adjust`, which no test module issues -- asfframework.virtual_sleep
           # calls it to move time, not to test the file. node.c, node_format.c,
           # drop.c, lex.c and vlib.h define no command of their own, and every
-          # test module that reaches them does so from a command defined for
-          # another file. cli.c defines `show memory` and `memory-trace`, which
-          # test/asf/test_vppinfra.py issues while testing the memory tracer,
-          # and `show cpu`, `test sleep`, `suspend`, none of them a suite
-          # written for cli.c. log.c's commands are issued by
-          # test/asf/test_vpe_api.py (`test log` and a log_dump read-back) and
-          # its `clear logging`/`set logging class`/`set logging size` by the
-          # nat44_ei, igmp, ipsec_tun_if_esp and neighbor suites, each as a
-          # step inside another feature's test. threads_cli.c's `show threads`
-          # is issued once, in the quic_crypto setup. stats/ is not testless:
-          # test/test_stats_client.py holds the ungated StatsNodeRecycleTestCase,
-          # which configures `per-node-counters on` and `update-interval` (the
-          # words stats/init.c parses) and regresses the node symlinks that
-          # stats/collector.c maintains. But the modules of stats/ define `show
-          # statistics hash` and `show statistics segment`, which no test
-          # issues, and there is no test_stats.py for the directory name, so
-          # no rule names them. The whole of unix/, pci/, dma/, vmbus/,
+          # test module that reaches them does so through a command written for
+          # another file: the dropped packets of test_vlib_errors.py do enter
+          # drop.c's terminal node and read the error string node.c registers,
+          # but that suite is written for the `show errors` report, not for the
+          # drop path. threads_cli.c's `show threads` is read by
+          # test/asf/test_cli.py as a worker-progress sample and by the
+          # quic_crypto setup, neither a suite written for the file. The rest of
+          # stats/ -- stats.c, provider_mem.c and shared.h -- defines no command
+          # any test module issues; `show statistics hash` of stats/cli.c stays
+          # unexercised even though the file is ruled for the `show statistics
+          # segment` that test/test_stats_client.py asserts, and there is no
+          # test_stats.py for the directory name. Apart from the unix/cli.c
+          # session layer ruled below, the whole of unix/, pci/, dma/, vmbus/,
           # linux/ and freebsd/ has no test in this tree.
           suite_file_alias() {
             case "$1" in
@@ -353,6 +355,45 @@ jobs:
               src/vlib/main.h|src/vlib/time.h|src/vlib/threads.h|src/vlib/threads.c)
                 printf '%s\n' time
                 ;;
+              # The CLI dispatch layer. test/test_vlib_errors.py was extended in
+              # the same commit as cli.c, cli.h and unix/cli.c to assert that a
+              # long report hands the main loop back between its batches, and
+              # test_show_runtime_cli_yields and test_show_runtime_cli_pager
+              # drive that cooperative dispatch. test/asf/test_cli.py reads
+              # `show cli hit` to assert the wait and echo counters advanced,
+              # so a change to cli.c's hit counter fails that suite too.
+              src/vlib/cli.c) printf '%s\n' vlib_errors cli ;;
+              # The yield callback these headers declare is what
+              # vlib_cli_input_with_yield dispatches through; the tests above
+              # reach it from the declaration, not from an inline body.
+              src/vlib/cli.h) printf '%s\n' vlib_errors ;;
+              # The unix session layer: test/asf/test_cli.py drives `wait`,
+              # `echo` and an `exec` script and asserts the "waited .250 sec."
+              # line unix/cli.c prints, and test_vlib_errors.py pages `show
+              # runtime verbose` through the pager and reads `show terminal`
+              # before it samples the session's suspend count.
+              src/vlib/unix/cli.c) printf '%s\n' cli vlib_errors ;;
+              # test/asf/test_vpe_api.py pins the `show logging` ordering that
+              # log.c formats and the `test log`/log_dump round trip, and its
+              # TestShowLogging class was added in the commit that rewrote
+              # show_log in log.c.
+              src/vlib/log.c|src/vlib/log.h) printf '%s\n' vpe_api ;;
+              # StatsNodeRecycleTestCase issues `show statistics segment` and
+              # asserts its listing, its `verbose` heap and a named lookup, and
+              # it parses `per-node-counters`/`update-interval` through init.c;
+              # its heartbeat case asserts the counter collector.c increments,
+              # and collector.c formats the node symlinks through
+              # format_vlib_stats_symlink, whose body is in format.c. That class
+              # carries no gcov tag, so it runs in a plain debug build. `show
+              # statistics hash` stays unexercised.
+              src/vlib/stats/cli.c|src/vlib/stats/init.c|\
+                src/vlib/stats/collector.c|src/vlib/stats/format.c)
+                printf '%s\n' stats_client
+                ;;
+              # The buffer pool inlines of buffer.h are the ones buffer.c
+              # implements and test/asf/test_buffers.py asserts through the
+              # `show buffers` layout, so the header shares buffer.c's suites.
+              src/vlib/buffer.h) printf '%s\n' vlib buffers ;;
             esac
           }
 
@@ -747,9 +788,10 @@ jobs:
           # a header from a pattern fails here rather than silently narrowing
           # the rule. A file of src/vlib that no rule names stays UNCOVERED
           # with its own report, which is the "must not gain a suite" case.
-          # cli.c is such a file: its commands are issued only as a step
-          # inside another feature's test, so the vlib module that exists must
-          # not be claimed for it.
+          # time.c is such a file: `set clock adjust` is issued only by the
+          # shared virtual_sleep helper, not by a suite written for the file,
+          # and handoff_cli.c's `show handoff` is issued by no test at all, so
+          # the vlib module that exists must not be claimed for either.
           expect_suite src/vlib/main.c vlib
           expect_suite src/vlib/node_cli.c vlib
           expect_suite src/vlib/format.c vlib
@@ -774,13 +816,63 @@ jobs:
           expect_suite src/vlib/buffer_funcs.h buffers
           expect_suite src/vlib/buffer_node.h buffers
           # The buffer pool code is read by both the vlib suite's `show
-          # buffers` coverage command and the buffer suite's pool assertions.
+          # buffers` coverage command and the buffer suite's pool assertions,
+          # and buffer.h holds the inlines of that same pool.
           expect_suite src/vlib/buffer.c "vlib buffers"
-          expect_vlib_uncovered src/vlib/cli.c
+          expect_suite src/vlib/buffer.h "vlib buffers"
+          # The CLI dispatch layer is reached by the error suite's yielding
+          # report and by its pager case, and cli.c's hit counter is read by
+          # the wait case of the cli suite.
+          expect_suite src/vlib/cli.c "vlib_errors cli"
+          expect_suite src/vlib/cli.h vlib_errors
+          expect_suite src/vlib/unix/cli.c "cli vlib_errors"
+          expect_suite src/vlib/log.c vpe_api
+          expect_suite src/vlib/log.h vpe_api
+          expect_suite src/vlib/stats/cli.c stats_client
+          expect_suite src/vlib/stats/init.c stats_client
+          expect_suite src/vlib/stats/collector.c stats_client
+          expect_suite src/vlib/stats/format.c stats_client
+          # The files of stats/ that no rule names keep their report, so the
+          # directory is not claimed whole by the rule above.
+          expect_vlib_uncovered src/vlib/stats/stats.c
+          expect_vlib_uncovered src/vlib/stats/shared.h
+          expect_vlib_uncovered src/vlib/stats/provider_mem.c
           expect_vlib_uncovered src/vlib/time.c
+          expect_vlib_uncovered src/vlib/handoff_cli.c
           # A subdirectory has no directory rule either, so the nested form of
           # the path is resolved by the same table and reported the same way.
           expect_vlib_uncovered src/vlib/dma/dma.c
+          # The bonding directory is named bonding and its module is
+          # test/test_bond.py, so the alias rule is what names it. Every member
+          # is asserted so that dropping the alias fails here rather than
+          # leaving the directory on the ip4 fallback. The fixture below
+          # asserts the alias in a tree that has the module, so the table stays
+          # covered even where the suite is absent.
+          if suite_module_exists bond; then
+            expect_suite src/vnet/bonding/node.c bond
+            expect_suite src/vnet/bonding/cli.c bond
+            expect_suite src/vnet/bonding/device.c bond
+            expect_suite src/vnet/bonding/bond_api.c bond
+            expect_suite src/vnet/bonding/bond.api bond
+            expect_suite src/vnet/bonding/node.h bond
+          else
+            expect_uncovered src/vnet/bonding/node.c \
+              "test/test_bond.py or test/asf/test_bond.py"
+          fi
+          bond_tree="${RUNNER_TEMP}/bond-alias-rule"
+          mkdir -p "${bond_tree}/src/vnet/bonding" "${bond_tree}/test"
+          : > "${bond_tree}/test/test_bond.py"
+          for member in node.c cli.c device.c bond_api.c bond.api; do
+            derived_bond=$(cd "${bond_tree}" && \
+              derive_suite_for_path "src/vnet/bonding/${member}" || true)
+            if [ "${derived_bond}" != "bond" ]; then
+              echo "::error::src/vnet/bonding/${member} with test_bond.py present: expected 'bond', derived '${derived_bond}'"
+              failures=$((failures + 1))
+            fi
+          done
+          # The alias is a rename, not a blanket claim: the table below asserts
+          # a directory whose name is also a module name keeps its own module,
+          # and expect_uncovered over a src/vnet directory keeps its report.
           # Check error rule resolution against the current tree. The fixture
           # below checks the mapping even on a tree without the module.
           if suite_module_exists vlib_errors; then
@@ -841,11 +933,14 @@ jobs:
           expect_suites "ip6 ip4" \
             src/vnet/ip/ip4_forward.c src/vnet/ip/ip6_forward.c test/test_ip6.py
           # The aggregate over the src/vlib table: a ruled file selects its
-          # suite, a file no rule names derives nothing and keeps the ip4
-          # fallback, and a multi-suite file contributes both names next to a
+          # suites, a file no rule names derives nothing and keeps the ip4
+          # fallback, and a multi-suite file contributes every name next to a
           # vnet suite in the same commit.
           expect_suites "counters" src/vlib/counter.c
-          expect_suites "ip4" src/vlib/cli.c
+          expect_suites "cli vlib_errors" src/vlib/cli.c
+          expect_suites "ip4" src/vlib/time.c
+          expect_suites "cli vlib_errors vpe_api" \
+            src/vlib/cli.c src/vlib/unix/cli.c src/vlib/log.c
           expect_suites "buffers ip6 vlib" \
             src/vlib/buffer.c src/vnet/ip/ip6_forward.c
           # A src/vlib change does not starve a src/vnet suite: the vlib suites
