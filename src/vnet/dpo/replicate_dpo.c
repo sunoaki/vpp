@@ -782,7 +782,21 @@ replicate_inline (vlib_main_t * vm,
 		continue;
 	      }
 
-	    vec_validate (rm->clones[thread_index], rep0->rep_n_buckets - 1);
+	    /*
+	     * reuse the scratch array left by the previous packet: vec_validate
+	     * zero fills every element between the current length and the
+	     * requested index, so resetting the length to zero after each packet
+	     * forced a zero fill of the whole array on the next one. grow the
+	     * array only when the replicate needs more buckets than it already
+	     * holds and leave the length at that high water mark.
+	     *
+	     * vlib_buffer_clone writes the first rep_n_buckets entries and the
+	     * loop below reads only the num_cloned prefix it reports, so an
+	     * entry left over from an earlier packet is never read.
+	     */
+	    if (rm->clones[thread_index] == 0 ||
+		vec_len (rm->clones[thread_index]) < rep0->rep_n_buckets)
+	      vec_validate (rm->clones[thread_index], rep0->rep_n_buckets - 1);
 
 	    num_cloned = vlib_buffer_clone (vm, bi0, rm->clones[thread_index],
                                             rep0->rep_n_buckets,
@@ -826,7 +840,6 @@ replicate_inline (vlib_main_t * vm,
 		    vlib_get_next_frame (vm, node, next_index, to_next, n_left_to_next);
 		  }
             }
-	    vec_reset_length (rm->clones[thread_index]);
         }
 
         vlib_put_next_frame (vm, node, next_index, n_left_to_next);
