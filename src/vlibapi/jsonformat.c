@@ -308,15 +308,19 @@ int
 vl_api_ip4_prefix_t_fromjson (void **mp, int *len, cJSON *o,
 			      vl_api_ip4_prefix_t *a)
 {
-    unformat_input_t input;
-    char *p = cJSON_GetStringValue(o);
-    if (!p)
-      return -1;
-    unformat_init_string (&input, p, strlen(p));
-    if (!unformat (&input, "%U/%d", unformat_ip4_address, &a->address,
-		   &a->len))
-      return -1;
-    return 0;
+  unformat_input_t input;
+  int plen;
+  char *p = cJSON_GetStringValue (o);
+
+  if (!p)
+    return -1;
+  unformat_init_string (&input, p, strlen (p));
+  if (!unformat (&input, "%U/%d", unformat_ip4_address, &a->address, &plen))
+    return -1;
+  if (plen < 0 || plen > 255)
+    return -1;
+  a->len = plen;
+  return 0;
 }
 
 int
@@ -344,12 +348,17 @@ vl_api_ip6_prefix_t_fromjson (void **mp, int *len, cJSON *o,
 			      vl_api_ip6_prefix_t *a)
 {
   unformat_input_t input;
-  char *p = cJSON_GetStringValue(o);
+  int plen;
+  char *p = cJSON_GetStringValue (o);
+
   if (!p)
     return -1;
-  unformat_init_string (&input, p, strlen(p));
-  if (!unformat (&input, "%U/%d", unformat_ip6_address, &a->address, &a->len))
+  unformat_init_string (&input, p, strlen (p));
+  if (!unformat (&input, "%U/%d", unformat_ip6_address, &a->address, &plen))
     return -1;
+  if (plen < 0 || plen > 255)
+    return -1;
+  a->len = plen;
   return 0;
 }
 
