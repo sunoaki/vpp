@@ -173,6 +173,10 @@ vlib_validate_log2_histogram (vlib_log2_histogram_main_t *hm, u32 num_bins)
   vlib_thread_main_t *tm = vlib_get_thread_main ();
   char *name = hm->stat_segment_name ? hm->stat_segment_name : hm->name;
 
+  /* bins[0] carries min_exp, so every histogram has at least one bin and the
+     per-thread vector always holds the header plus num_bins bins. */
+  num_bins = clib_max (num_bins, 1);
+
   if (name == 0)
     {
       if (hm->bins == 0)
@@ -181,8 +185,7 @@ vlib_validate_log2_histogram (vlib_log2_histogram_main_t *hm, u32 num_bins)
 	  vec_validate (hm->bins, tm->n_vlib_mains - 1);
 	  for (int i = 0; i < tm->n_vlib_mains; i++)
 	    {
-	      vec_validate_aligned (hm->bins[i], num_bins - 1,
-				    CLIB_CACHE_LINE_BYTES);
+	      vec_validate_aligned (hm->bins[i], num_bins, CLIB_CACHE_LINE_BYTES);
 	    }
 	  return;
 	}
