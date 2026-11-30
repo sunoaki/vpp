@@ -47,7 +47,12 @@ extern u8 *format_qos_egress_map (u8 * s, va_list * args);
 extern void qos_egress_map_update (qos_egress_map_id_t tid,
 				   qos_source_t input_source,
 				   qos_bits_t * values);
-extern void qos_egress_map_delete (qos_egress_map_id_t tid);
+
+/**
+ * Delete a map. Returns VNET_API_ERROR_INSTANCE_IN_USE, and leaves the map
+ * in place, when an interface is still using it for QoS marking.
+ */
+extern int qos_egress_map_delete (qos_egress_map_id_t tid);
 
 /**
  * Get the VPP QoS map index from the user's map-ID
