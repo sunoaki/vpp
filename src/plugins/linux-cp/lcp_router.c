@@ -2572,20 +2572,49 @@ lcp_router_route_mk_mprefix (struct rtnl_route *r, mfib_prefix_t *p)
   return 0;
 }
 
+/*
+ * Turn the labels a netlink attribute carries into the path's label stack.
+ * The attribute is only as long as netlink made it, and one label is four
+ * bytes, so the stack ends where the attribute ends. A length that names no
+ * whole label, or one whose bottom of stack bit never appears, is not a
+ * label stack and yields 0, as does an absent attribute. The difference the
+ * caller needs to tell the two cases apart is whether addr is NULL. The
+ * stack is only written once an end has been found within the attribute, so
+ * a rejected attribute leaves nothing behind in the path.
+ */
 static int
 lcp_router_mpls_nladdr_to_path (fib_route_path_t *path, struct nl_addr *addr)
 {
+  struct mpls_label *stack;
+  u32 len, nlabels, bottom, i, entry, label;
+  u8 exp, ttl;
+
   if (!addr)
     return 0;
 
-  struct mpls_label *stack = nl_addr_get_binary_addr (addr);
-  u32 entry, label;
-  u8 exp, ttl;
-  int label_count = 0;
-
-  while (1)
+  len = nl_addr_get_len (addr);
+  if ((0 == len) || (0 != len % sizeof (struct mpls_label)))
     {
-      entry = ntohl (stack[label_count++].entry);
+      LCP_ROUTER_ERROR ("ignore mpls label stack of %u bytes", len);
+      return 0;
+    }
+
+  stack = nl_addr_get_binary_addr (addr);
+  nlabels = len / sizeof (struct mpls_label);
+
+  for (bottom = 0; bottom < nlabels; bottom++)
+    if (ntohl (stack[bottom].entry) & MPLS_LS_S_MASK)
+      break;
+
+  if (bottom == nlabels)
+    {
+      LCP_ROUTER_ERROR ("ignore mpls label stack with no bottom of stack");
+      return 0;
+    }
+
+  for (i = 0; i <= bottom; i++)
+    {
+      entry = ntohl (stack[i].entry);
       label = (entry & MPLS_LS_LABEL_MASK) >> MPLS_LS_LABEL_SHIFT;
       exp = (entry & MPLS_LS_TC_MASK) >> MPLS_LS_TC_SHIFT;
       ttl = (entry & MPLS_LS_TTL_MASK) >> MPLS_LS_TTL_SHIFT;
@@ -2596,11 +2625,9 @@ lcp_router_mpls_nladdr_to_path (fib_route_path_t *path, struct nl_addr *addr)
 	.fml_ttl = ttl,
       };
       vec_add1 (path->frp_label_stack, fml);
-
-      if (entry & MPLS_LS_S_MASK)
-	break;
     }
-  return label_count;
+
+  return bottom + 1;
 }
 
 typedef struct
@@ -2723,13 +2750,23 @@ lcp_router_route_path_parse (struct rtnl_nexthop *rnh, void *arg)
 	      LCP_ROUTER_DBG (" is label swap to %u",
 			      path->frp_label_stack[0].fml_value);
 	    }
-	  else
+	  else if (!addr)
 	    {
 	      fib_mpls_label_t fml = {
 		.fml_value = MPLS_LABEL_POP,
 	      };
 	      vec_add1 (path->frp_label_stack, fml);
 	      LCP_ROUTER_DBG (" is label pop");
+	    }
+	  else
+	    {
+	      /* The nexthop names a label stack, so it is a swap, and reading
+	       * the attribute found no stack in it. Installing the path as a
+	       * pop would forward where the kernel swaps. */
+	      LCP_ROUTER_ERROR ("invalid mpls label stack");
+	      ctx->invalid = true;
+	      vec_dec_len (ctx->paths, 1);
+	      return;
 	    }
 	}
 
