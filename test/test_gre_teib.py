@@ -218,10 +218,9 @@ class TestGreTeib(VppTestCase):
         Each peer this case adds is removed by handle, and the second one is
         removed before the tunnel goes. Since teib.c's interface add/del
         callback now deletes an entry with its interface, the tunnel delete
-        would also take the entry, and teardown would then query a peer that
-        names a sw_if_index the API no longer accepts; teib_api.c validates
-        that index before the delete. Removing the peer first keeps the
-        assertions on teib_entry_del's own path, which is what this case pins.
+        would also take the entry, and the assertions below would no longer
+        run on teib_entry_del's own path. Removing the peer first keeps this
+        case pinning that path, which is what it is for.
         """
         for is_ip6 in (False, True):
             with self.subTest(is_ip6=is_ip6):
@@ -346,35 +345,56 @@ class TestGreTeib(VppTestCase):
 
         The interface that takes the index over is created next, and only
         then is the dump read again: an entry left behind is keyed by the index
-        alone, so it is listed against the new interface. A peer added on the
-        new interface for the same address reachable from the same underlay is
-        accepted and listed once, which pins that the hash slot went with the
-        entry: a stale key would answer the add with ENTRY_ALREADY_EXISTS and
-        leave the dump listing the old peer beside the new one.
+        alone, so it is listed against the new interface. What pins the hash
+        slot is that the dump for the new interface lists no peer at all before
+        the add: a stale key would be listed there. The add that follows is
+        expected to succeed through the papi provider's default retval check,
+        so a stale key answering ENTRY_ALREADY_EXISTS fails here too.
+
+        The last subTest repeats this with an IPv6 link-local peer, the branch
+        teib_adj_fib_remove sends through ip6_ll_table_entry_delete rather than
+        fib_table_entry_path_remove. Its entry is in the tunnel's own
+        link-local table, which ip6_link_interface_add_del tears down at the
+        low priority for the interface's own /128; that delete only unlocks
+        the table when its FIB_SOURCE_IP6_ND count reaches zero, so the peer's
+        /128 is what keeps the table alive until the high-priority callback
+        removes the entry. That branch had no coverage: the suites that do use
+        a link-local peer remove it while the tunnel is still there. The peer
+        is created through make_peer like the others, so its next hop is the
+        pg0 remote address of its own family and the peer address is what puts
+        this entry in the link-local path.
         """
-        for is_ip6 in (False, True):
-            with self.subTest(is_ip6=is_ip6):
+        cases = [
+            (False, "198.19.0.6"),
+            (True, "2001:db8::6"),
+            (True, "fe80:2::6"),
+        ]
+        for is_ip6, peer in cases:
+            with self.subTest(peer=peer):
                 table = VppIpTable(self, 1, is_ip6=is_ip6).add_vpp_config()
                 try:
-                    peer = "198.19.0.6" if not is_ip6 else "2001:db8::6"
                     tunnel = self.make_tunnel(is_ip6, 0x12345678, multipoint=True)
                     self.bind_to_table(tunnel, is_ip6, 1)
                     self.make_peer(tunnel, is_ip6, peer)
                     self.assertEqual(self.teib_peers_on(tunnel.sw_if_index), [peer])
-                    self.assertTrue(self.peer_has_adj_fib(is_ip6, 1, peer, tunnel))
-                    self.assertFalse(self.peer_has_adj_fib(is_ip6, 0, peer, tunnel))
+                    link_local = peer.startswith("fe80:")
+                    if not link_local:
+                        self.assertTrue(self.peer_has_adj_fib(is_ip6, 1, peer, tunnel))
+                        self.assertFalse(self.peer_has_adj_fib(is_ip6, 0, peer, tunnel))
 
                     self.delete_tunnel(tunnel)
                     self.assertEqual(self.teib_peers_on(tunnel.sw_if_index), [])
-                    self.assertFalse(self.peer_has_adj_fib(is_ip6, 0, peer, tunnel))
-                    self.assertFalse(self.peer_has_adj_fib(is_ip6, 1, peer, tunnel))
+                    if not link_local:
+                        self.assertFalse(self.peer_has_adj_fib(is_ip6, 0, peer, tunnel))
+                        self.assertFalse(self.peer_has_adj_fib(is_ip6, 1, peer, tunnel))
 
                     reused = self.make_tunnel(is_ip6, 0x12345678, multipoint=True)
                     self.assertEqual(reused.sw_if_index, tunnel.sw_if_index)
                     self.assertEqual(self.teib_peers_on(reused.sw_if_index), [])
                     self.make_peer(reused, is_ip6, peer)
                     self.assertEqual(self.teib_peers_on(reused.sw_if_index), [peer])
-                    self.assertTrue(self.peer_has_adj_fib(is_ip6, 0, peer, reused))
+                    if not link_local:
+                        self.assertTrue(self.peer_has_adj_fib(is_ip6, 0, peer, reused))
                     self.delete_tunnel(reused)
                 finally:
                     self.registry.unregister(table.object_id(), self.logger)
