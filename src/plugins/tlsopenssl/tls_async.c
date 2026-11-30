@@ -382,6 +382,9 @@ tls_async_openssl_callback (SSL * s, void *cb_arg)
  * already been set in the initial call, and are meaningless here.
  * Therefore setting buf=null,num=0, to emphasize the point.
  * On successful write, TLS context total_async_write bytes are updated.
+ * A resumed job can also return a negative value, e.g. when the write needs
+ * transport progress (WANT_WRITE/WANT_READ). Nothing was written in that
+ * case, so neither the tx fifo nor total_async_write is modified.
  */
 static int
 openssl_async_write_from_fifo_into_ssl (svm_fifo_t *f, SSL *ssl,
@@ -391,6 +394,9 @@ openssl_async_write_from_fifo_into_ssl (svm_fifo_t *f, SSL *ssl,
 
   wrote = SSL_write (ssl, NULL, 0);
   ossl_check_err_is_fatal (ssl, wrote);
+
+  if (PREDICT_FALSE (wrote < 0))
+    return wrote;
 
   oc->async_ctx.total_async_write -= wrote;
   TLS_DBG (1, "CTX: %p Wrote: %d Remaining: %d", oc, wrote,
@@ -990,8 +996,14 @@ tls_async_write_event_handler (void *async_evt, void *unused)
 	}
     }
   err = SSL_get_error (ssl, wrote);
-  if (err == SSL_ERROR_WANT_WRITE)
+  if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ)
     {
+      /*
+       * The resumed job made no progress: it needs tx space for WANT_WRITE
+       * or rx data for WANT_READ. Re-arm the event so that the same paused
+       * job is resumed, as the handshake handler does, without dequeuing
+       * anything from the app tx fifo.
+       */
       vpp_tls_async_init_event (ctx, tls_async_write_event_handler,
 				tls_session, SSL_ASYNC_EVT_WR, sp,
 				sp->max_burst_size);
