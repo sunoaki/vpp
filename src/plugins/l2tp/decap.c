@@ -113,7 +113,7 @@ last_stage (vlib_main_t * vm, vlib_node_runtime_t * node, vlib_buffer_t * b)
   vlib_error_main_t *em = &vm->error_main;
   l2tpv3_header_t *l2tp;
   u32 counter_index;
-  l2t_session_t *session = 0;
+  l2t_session_t *session;
   u32 session_index;
   u32 next_index;
   u8 l2tp_decap_local = (l2t_decap_local_node.index == n->index);
@@ -204,9 +204,9 @@ done:
 	}
       else
 	{
-	  /* Go to next node on the ip6 configuration chain */
-	  if (PREDICT_TRUE (session != 0))
-	    vnet_feature_next (&next_index, b);
+	  /* Continue along the feature arc configured on this interface.
+	     NO_INTERCEPT is a pseudo index and must never be enqueued. */
+	  vnet_feature_next (&next_index, b);
 	}
     }
 
