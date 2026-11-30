@@ -78,6 +78,8 @@ vl_api_string_cJSON_AddToObject (cJSON *const object, const char *const name,
 
 CJSON_PUBLIC (u8 *) u8string_fromjson (cJSON *o, char *fieldname);
 CJSON_PUBLIC (int) u8string_fromjson2 (cJSON *o, char *fieldname, u8 *data);
+CJSON_PUBLIC (int)
+u8string_fromjson2_len (cJSON *o, char *fieldname, u8 *data, u32 data_len);
 CJSON_PUBLIC (int) vl_api_u8_string_fromjson (cJSON *o, u8 *s, int len);
 
 #define foreach_type_tojson                                                   \
