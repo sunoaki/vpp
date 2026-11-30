@@ -34,23 +34,22 @@ vnet_punt_get_server_pathname (void)
 }
 
 static void
-punt_client_l4_db_add (ip_address_family_t af, u16 port, u32 index)
+punt_client_l4_db_add (ip_address_family_t af, ip_protocol_t protocol, u16 port, u32 index)
 {
   punt_main_t *pm = &punt_main;
 
-  pm->db.clients_by_l4_port = hash_set (pm->db.clients_by_l4_port,
-					punt_client_l4_mk_key (af, port),
-					index);
+  pm->db.clients_by_l4_port =
+    hash_set (pm->db.clients_by_l4_port, punt_client_l4_mk_key (af, protocol, port), index);
 }
 
 static u32
-punt_client_l4_db_remove (ip_address_family_t af, u16 port)
+punt_client_l4_db_remove (ip_address_family_t af, ip_protocol_t protocol, u16 port)
 {
   punt_main_t *pm = &punt_main;
   u32 key, index = ~0;
   uword *p;
 
-  key = punt_client_l4_mk_key (af, port);
+  key = punt_client_l4_mk_key (af, protocol, port);
   p = hash_get (pm->db.clients_by_l4_port, key);
 
   if (p)
@@ -169,12 +168,12 @@ punt_socket_register_l4 (vlib_main_t * vm,
 	IP_PROTOCOL_UDP, protocol);
     }
 
-  c = punt_client_l4_get (af, port);
+  c = punt_client_l4_get (af, protocol, port);
 
   if (NULL == c)
     {
       pool_get_zero (pm->punt_client_pool, c);
-      punt_client_l4_db_add (af, port, c - pm->punt_client_pool);
+      punt_client_l4_db_add (af, protocol, port, c - pm->punt_client_pool);
     }
 
   snprintf (c->caddr.sun_path, sizeof (c->caddr.sun_path), "%s",
@@ -274,7 +273,7 @@ punt_socket_unregister_l4 (ip_address_family_t af,
 				IP_PROTOCOL_UDP, protocol);
     }
 
-  pci = punt_client_l4_db_remove (af, port);
+  pci = punt_client_l4_db_remove (af, protocol, port);
 
   if (~0 != pci)
     pool_put_index (punt_main.punt_client_pool, pci);
