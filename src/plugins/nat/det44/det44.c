@@ -71,6 +71,22 @@ det44_add_del_addr_to_fib (ip4_address_t * addr, u8 p_len, u32 sw_if_index,
 }
 
 /*
+ * snat_det_add_map allocates a map's whole session table up front and holds
+ * it until the map is deleted: DET44_SES_PER_USER entries for each of the
+ * map's 2^(32 - in_plen) inside addresses. The table is allocated from the
+ * default heap, which vpp initialises to 1G unless the startup config raises
+ * it, and clib_mem_alloc_aligned calls os_out_of_memory, which panics, when
+ * the heap cannot serve the request. So a map whose table does not fit the
+ * heap does not fail with an error to the operator, it aborts vpp.
+ *
+ * 384M is a third of that default heap and is also 2^24 sessions of the 24
+ * bytes snat_det_session_t takes. It admits every inside prefix of 18 bits
+ * or longer, which includes the /24 and /32 the tests and a deployment use.
+ * An inside prefix of 17 bits would ask for 750M and is refused.
+ */
+#define DET44_MAP_MAX_SESSION_BYTES (384ULL << 20)
+
+/*
  * sharing_ratio is 2^(out_plen - in_plen) and ports_per_host is
  * (65535 - 1023) / sharing_ratio, so both prefix lengths have to be
  * ranged against each other before either division runs. An inside
@@ -80,16 +96,17 @@ det44_add_del_addr_to_fib (ip4_address_t * addr, u8 p_len, u32 sw_if_index,
  * past ip4_main.fib_masks, and a length below 2 shifts the signed
  * literal 1 by 31 or more.
  *
- * A map also sizes its session table from
- * DET44_SES_PER_USER * 2^(32 - in_plen), and snat_det_user_ses_offset
- * derives offsets into that table in u32, so the count has to stay
- * there. The range check above leaves in_plen in [2, 32] before the
- * count is computed.
+ * The session count is then bounded twice. snat_det_user_ses_offset
+ * returns the offset of a user's first session in u32, so the count has
+ * to stay below CLIB_U32_MAX for that arithmetic to name the whole table.
+ * Independently, the table is allocated in one piece, so the count has to
+ * fit the memory ceiling above. The byte ceiling is the tighter of the
+ * two for the default heap and is what leaves in_plen at 18 or more.
  */
 static int
 det44_map_prefix_lengths_check (u8 in_plen, u8 out_plen)
 {
-  u64 ses_count;
+  u64 ses_count, ses_bytes;
 
   if (in_plen < 2 || out_plen > 32 || in_plen > out_plen || out_plen - in_plen > 15)
     {
@@ -105,6 +122,16 @@ det44_map_prefix_lengths_check (u8 in_plen, u8 out_plen)
       det44_log_err ("det44 map with in_plen %u out_plen %u sizes a session "
 		     "table a u32 offset cannot address",
 		     in_plen, out_plen);
+      return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
+    }
+
+  ses_bytes = ses_count * sizeof (snat_det_session_t);
+  if (ses_bytes > DET44_MAP_MAX_SESSION_BYTES)
+    {
+      det44_log_err ("det44 map with in_plen %u out_plen %u needs a %llu byte "
+		     "session table, above the %llu byte limit",
+		     in_plen, out_plen, (unsigned long long) ses_bytes,
+		     (unsigned long long) DET44_MAP_MAX_SESSION_BYTES);
       return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
     }
 
@@ -173,9 +200,9 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
       mp->sharing_ratio = (1 << (32 - in_plen)) / (1 << (32 - out_plen));
       mp->ports_per_host = (65535 - 1023) / mp->sharing_ratio;
 
-      /* The check above admits a count up to CLIB_U32_MAX, which an int
-	 expression cannot hold, so the index is formed in u64 and only
-	 then narrowed by the vector code. */
+      /* The check above already bounded this count, so the index is formed
+	 in u64 to keep the shift and the expression that sizes the vector
+	 out of an int. */
       vec_validate_init_empty (mp->sessions, ((u64) DET44_SES_PER_USER << (32 - in_plen)) - 1,
 			       empty_snat_det_session);
     }
