@@ -251,6 +251,7 @@ icmp_out2in_ed_slow_path (snat_main_t *sm, vlib_buffer_t *b, ip4_header_t *ip,
 out:
   if (NAT_NEXT_DROP == next && s)
     {
+      nat44_ed_free_session_data (sm, s, thread_index, 0);
       nat_ed_session_delete (sm, s, thread_index, 1);
       s = 0;
     }
