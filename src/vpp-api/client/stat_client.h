@@ -90,7 +90,7 @@ typedef struct
 #define STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC (1ULL * 1000ULL * 1000ULL * 1000ULL)
 
 #define STAT_SEGMENT_ACCESS_OK	    0
-#define STAT_SEGMENT_ACCESS_TIMEOUT -1
+#define STAT_SEGMENT_ACCESS_TIMEOUT (-1)
 
 static inline uint64_t
 _time_now_nsec (void)
@@ -113,10 +113,11 @@ stat_segment_adjust (stat_client_main_t * sm, void *data)
 /*
  * Wait for any in-progress segment update to complete.
  *
- * Returns 0 on success, or STAT_SEGMENT_ACCESS_TIMEOUT if the wait exceeded
- * the timeout set with stat_segment_set_timeout_nsec(), or
- * STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC when no timeout was set. On timeout the
- * directory vector is left untouched and the caller must not use it.
+ * Returns STAT_SEGMENT_ACCESS_OK on success, or STAT_SEGMENT_ACCESS_TIMEOUT
+ * if the wait exceeded the timeout set with stat_segment_set_timeout_nsec();
+ * the wait is bounded by STAT_SEGMENT_DEFAULT_TIMEOUT_NSEC when no timeout
+ * is set. On timeout the directory vector is left untouched and the caller
+ * must not use it.
  */
 static inline int
 stat_segment_access_start (stat_segment_access_t * sa,
