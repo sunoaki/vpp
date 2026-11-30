@@ -439,16 +439,28 @@ vl_api_cnat_snat_policy_add_del_exclude_pfx_t_handler (
   vl_api_cnat_snat_policy_add_del_exclude_pfx_t *mp)
 {
   vl_api_cnat_snat_policy_add_del_exclude_pfx_reply_t *rmp;
+  cnat_snat_policy_entry_t *cpe;
   ip_prefix_t pfx;
   int rv;
 
-  ip_prefix_decode2 (&mp->prefix, &pfx);
-  cnat_snat_policy_entry_t *cpe = cnat_snat_policy_entry_get_default ();
+  /* ip_prefix_decode2() fills pfx before validating it, so a rejected prefix
+     would reach the policy table half decoded. An unknown family is rejected
+     here as well, because ip_prefix_validate() asserts on it. */
+  if (mp->prefix.address.af != ADDRESS_IP4 && mp->prefix.address.af != ADDRESS_IP6)
+    rv = VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
+  else
+    rv = ip_prefix_decode2 (&mp->prefix, &pfx);
+
+  if (rv)
+    goto done;
+
+  cpe = cnat_snat_policy_entry_get_default ();
   if (mp->is_add)
     rv = cnat_snat_policy_add_pfx (cpe, &pfx, 0 /* rw */, 0 /* is_src */);
   else
     rv = cnat_snat_policy_del_pfx (cpe, &pfx, 0 /* is_src */);
 
+done:
   REPLY_MACRO (VL_API_CNAT_SNAT_POLICY_ADD_DEL_EXCLUDE_PFX_REPLY);
 }
 
