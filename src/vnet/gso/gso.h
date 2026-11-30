@@ -314,6 +314,7 @@ gso_segment_buffer_inline (vlib_main_t *vm,
     {
       vlib_buffer_free (vm, ptd->split_buffers, n_alloc);
       vec_reset_length (ptd->split_bufs);
+      vec_set_len (ptd->split_buffers, 0);
       return 0;
     }
 
