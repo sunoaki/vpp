@@ -583,6 +583,11 @@ const static tls_engine_vft_t mbedtls_engine = {
   .ctx_transport_reset = mbedtls_transport_reset,
   .ctx_app_close = mbedtls_app_close,
   .ctx_reinit_cachain = mbedtls_reinit_ca_chain,
+  /* No ctx_detach/ctx_attach: this engine builds only
+   * MBEDTLS_SSL_TRANSPORT_STREAM contexts, so it cannot carry a dtls session,
+   * which the tls layer migrates to the worker that receives the first
+   * datagram. tls_start_listen () and dtls_connect () refuse dtls for an
+   * engine without these slots. */
 };
 
 int
