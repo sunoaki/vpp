@@ -154,11 +154,13 @@ vlib_node_unserialize (u8 * vector)
 {
   serialize_main_t _sm, *sm = &_sm;
   u32 nnodes, nnexts;
-  u32 nstat_vms;
+  u64 nstat_vms;
+  uword n_bytes;
   vlib_node_t *node;
   vlib_node_t **nodes;
   vlib_node_t ***nodes_by_thread = 0;
-  int i, j, k;
+  u64 i;
+  int j, k;
   u64 l, v, c, d;
   state_string_enum_t state_code;
   int stats_present;
@@ -175,6 +177,22 @@ vlib_node_unserialize (u8 * vector)
    */
   if (nstat_vms == 0)
     return nodes_by_thread;
+
+  /*
+   * Every thread needs at least one byte for its node count, so a count
+   * larger than the bytes left in the stream cannot be genuine. Compare
+   * before vec_validate sizes a vector from it: the count is read as u64
+   * and kept that way, so a value above 2^32 is rejected here instead of
+   * being truncated into a smaller, wrong count.
+   */
+  n_bytes = sm->stream.n_buffer_bytes - sm->stream.current_buffer_index;
+  if (nstat_vms > n_bytes)
+    {
+      clib_warning ("node graph thread count %llu exceeds %llu remaining "
+		    "bytes, ignoring the graph",
+		    (unsigned long long) nstat_vms, (unsigned long long) n_bytes);
+      return nodes_by_thread;
+    }
 
   vec_validate (nodes_by_thread, nstat_vms - 1);
   vec_set_len (nodes_by_thread, 0);
