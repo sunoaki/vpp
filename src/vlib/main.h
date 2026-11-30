@@ -438,13 +438,17 @@ vlib_last_vectors_per_main_loop (vlib_main_t * vm)
   return vm->internal_node_last_vectors_per_main_loop;
 }
 
-always_inline void
-vlib_node_runtime_perf_counter (vlib_main_t * vm, vlib_node_runtime_t * node,
-				vlib_frame_t * frame, uword n, u64 t,
-				vlib_node_runtime_perf_call_type_t call_type)
+always_inline vlib_node_runtime_perf_callback_data_t *
+vlib_node_runtime_perf_callbacks_get (vlib_main_t *vm)
 {
-  vlib_node_runtime_perf_callback_data_t *v =
-    clib_callback_data_check_and_get (&vm->vlib_node_runtime_perf_callbacks);
+  return clib_callback_data_check_and_get (&vm->vlib_node_runtime_perf_callbacks);
+}
+
+always_inline void
+vlib_node_runtime_perf_counter_call (vlib_node_runtime_perf_callback_data_t *v, vlib_main_t *vm,
+				     vlib_node_runtime_t *node, vlib_frame_t *frame, uword n, u64 t,
+				     vlib_node_runtime_perf_call_type_t call_type)
+{
   if (vec_len (v))
     {
       vlib_node_runtime_perf_callback_args_t args = {
@@ -457,6 +461,14 @@ vlib_node_runtime_perf_counter (vlib_main_t * vm, vlib_node_runtime_t * node,
       };
       clib_callback_data_call_vec (v, &args);
     }
+}
+
+always_inline void
+vlib_node_runtime_perf_counter (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
+				uword n, u64 t, vlib_node_runtime_perf_call_type_t call_type)
+{
+  vlib_node_runtime_perf_counter_call (vlib_node_runtime_perf_callbacks_get (vm), vm, node, frame,
+				       n, t, call_type);
 }
 
 always_inline void vlib_set_queue_signal_callback

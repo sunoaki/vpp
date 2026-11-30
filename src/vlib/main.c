@@ -846,6 +846,7 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
   vlib_node_main_t *nm = &vm->node_main;
   vlib_next_frame_t *nf;
   vlib_node_type_atts_t attr = node_type_attrs[type];
+  vlib_node_runtime_perf_callback_data_t *perf_callbacks;
 
   if (CLIB_DEBUG > 0)
     {
@@ -884,8 +885,11 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 			     last_time_stamp, frame ? frame->n_vectors : 0,
 			     /* is_after */ 0);
 
-  vlib_node_runtime_perf_counter (vm, node, frame, 0, last_time_stamp,
-				  VLIB_NODE_RUNTIME_PERF_BEFORE);
+  /* Fetch the callback set once, the BEFORE and AFTER hooks share it. */
+  perf_callbacks = vlib_node_runtime_perf_callbacks_get (vm);
+
+  vlib_node_runtime_perf_counter_call (perf_callbacks, vm, node, frame, 0, last_time_stamp,
+				       VLIB_NODE_RUNTIME_PERF_BEFORE);
 
   /*
    * Turn this on if you run into
@@ -912,8 +916,8 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   t = clib_cpu_time_now ();
 
-  vlib_node_runtime_perf_counter (vm, node, frame, n, t,
-				  VLIB_NODE_RUNTIME_PERF_AFTER);
+  vlib_node_runtime_perf_counter_call (perf_callbacks, vm, node, frame, n, t,
+				       VLIB_NODE_RUNTIME_PERF_AFTER);
 
   vlib_elog_main_loop_event (vm, node->node_index, t, n, 1 /* is_after */ );
 
