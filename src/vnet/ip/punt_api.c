@@ -207,16 +207,22 @@ vl_api_punt_socket_register_t_handler (vl_api_punt_socket_register_t * mp)
 				&pr, (char *) mp->pathname);
   if (error)
     {
-      rv = -1;
+      /* Only errors carrying a specific API code are reported as such; the
+       * rest keep the generic failure the caller has always seen. */
+      rv = clib_error_get_code (error);
+      if (rv >= 0)
+	rv = -1;
       clib_error_report (error);
     }
 
   char *p = vnet_punt_get_server_pathname ();
 
-  REPLY_MACRO2 (VL_API_PUNT_SOCKET_REGISTER_REPLY,
-  ({
-    memcpy ((char *) rmp->pathname, p, sizeof (rmp->pathname));
-  }));
+  /* The server pathname is only meaningful to a client that registered
+   * successfully; withhold it from an error reply. */
+  REPLY_MACRO2_ZERO (VL_API_PUNT_SOCKET_REGISTER_REPLY, {
+    if (0 == rv)
+      memcpy ((char *) rmp->pathname, p, sizeof (rmp->pathname));
+  });
 }
 
 typedef struct punt_socket_send_ctx_t_
