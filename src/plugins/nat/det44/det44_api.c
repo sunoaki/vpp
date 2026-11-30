@@ -348,10 +348,10 @@ vl_api_det44_session_dump_t_handler (vl_api_det44_session_dump_t * mp)
     return;
 
   /* det44_map_prefix_lengths_check admits only maps whose session table
-     fits a u32 offset, which leaves in_plen at least 10. The largest
-     offset snat_det_user_ses_offset returns is then (1000 << 22) - 1000,
+     fits its memory ceiling, which leaves in_plen at least 18. The largest
+     offset snat_det_user_ses_offset returns is then (1000 << 14) - 1000,
      and the walk below adds at most 999 to it, so the last index read is
-     (1000 << 22) - 1 = 4194303999, inside the u32 return type. */
+     16383999, inside the u32 return type. */
   s = m->sessions + snat_det_user_ses_offset (&user_addr, m->in_plen);
   for (i = 0; i < DET44_SES_PER_USER; i++)
     {
@@ -689,8 +689,8 @@ vl_api_nat_det_session_dump_t_handler (vl_api_nat_det_session_dump_t * mp)
     return;
 
   /* Same bound as vl_api_det44_session_dump_t_handler: the map sizing
-     check keeps in_plen at least 10, so the last index read here is
-     (1000 << 22) - 1 = 4194303999, inside the u32 return type. */
+     check keeps in_plen at least 18, so the last index read here is
+     16383999, inside the u32 return type. */
   s = m->sessions + snat_det_user_ses_offset (&user_addr, m->in_plen);
   for (i = 0; i < DET44_SES_PER_USER; i++)
     {
