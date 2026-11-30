@@ -93,7 +93,13 @@ cnat_endpoint_decode (const vl_api_cnat_endpoint_t * in,
   out->ce_sw_if_index = clib_net_to_host_u32 (in->sw_if_index);
   out->ce_flags = 0;
   if (out->ce_sw_if_index == INDEX_INVALID)
-    ip_address_decode2 (&in->addr, &out->ce_ip);
+    {
+      /* ip_address_decode2() leaves ce_ip untouched for an unknown family,
+	 and the caller picks the family from ce_ip.version. */
+      if (in->addr.af != ADDRESS_IP4 && in->addr.af != ADDRESS_IP6)
+	return VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
+      ip_address_decode2 (&in->addr, &out->ce_ip);
+    }
   else
     rv = ip_address_family_decode (in->if_af, &out->ce_ip.version);
   return rv;
