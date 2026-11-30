@@ -563,19 +563,25 @@ void
 vlib_stats_rename_symlink (u64 entry_index, char *fmt, ...)
 {
   vlib_stats_segment_t *sm = vlib_stats_get_segment ();
-  vlib_stats_entry_t *e = vlib_stats_get_entry (sm, entry_index);
+  vlib_stats_entry_t *e;
   va_list va;
   u8 *new_name;
-
-  hash_unset_str_key_free (&sm->directory_vector_by_name, e->name);
 
   va_start (va, fmt);
   new_name = va_format (0, fmt, &va);
   va_end (va);
-
   vec_add1 (new_name, 0);
+
+  vlib_stats_segment_lock ();
+
+  e = vlib_stats_get_entry (sm, entry_index);
+
+  hash_unset_str_key_free (&sm->directory_vector_by_name, e->name);
   vlib_stats_set_entry_name (e, (char *) new_name);
   hash_set_str_key_alloc (&sm->directory_vector_by_name, e->name, entry_index);
+
+  vlib_stats_segment_unlock ();
+
   vec_free (new_name);
 }
 
