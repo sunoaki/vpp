@@ -32,7 +32,7 @@ nat_add_del_ip4_pool_addr (nat_ip4_pool_t * pool, ip4_address_t addr,
     {
       if (pool->pool_addr[i].addr.as_u32 == addr.as_u32)
 	{
-	  a = pool->pool_addr + 1;
+	  a = pool->pool_addr + i;
 	  break;
 	}
     }
