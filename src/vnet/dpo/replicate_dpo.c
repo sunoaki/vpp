@@ -765,6 +765,23 @@ replicate_inline (vlib_main_t * vm,
                 cm, thread_index, repi0, 1,
                 vlib_buffer_length_in_chain(vm, b0));
 
+	    if (PREDICT_FALSE (0 == rep0->rep_n_buckets))
+	      {
+		/*
+		 * the replicate has no buckets yet, so there is nothing to
+		 * clone the packet to. hand the original to the drop, which
+		 * is next index 0 for all three nodes.
+		 */
+		b0->error = node->errors[REPLICATE_DPO_ERROR_BUFFER_ALLOCATION_FAILURE];
+		next0 = 0;
+		to_next[0] = bi0;
+		to_next += 1;
+		n_left_to_next -= 1;
+		vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next, n_left_to_next, bi0,
+						 next0);
+		continue;
+	      }
+
 	    vec_validate (rm->clones[thread_index], rep0->rep_n_buckets - 1);
 
 	    num_cloned = vlib_buffer_clone (vm, bi0, rm->clones[thread_index],
