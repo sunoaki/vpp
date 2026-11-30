@@ -1951,6 +1951,62 @@ class TestMPLS(VppTestCase):
         )
         self.send_and_assert_no_replies(self.pg0, tx, "RPF-ID drop 56")
 
+    def test_mcast_route_dump(self):
+        """MPLS route dump reports the multicast marker"""
+
+        def dumped_is_multicast(table_id, label, eos_bit):
+            for e in self.vapi.mpls_route_dump(table_id):
+                r = e.mr_route
+                if (
+                    table_id == r.mr_table_id
+                    and label == r.mr_label
+                    and eos_bit == r.mr_eos
+                ):
+                    return r.mr_is_multicast
+            return None
+
+        #
+        # one multicast route replicating to pg2 and pg3, and one unicast
+        # route, so the marker has to be reported per route and not as a
+        # constant
+        #
+        route_3500_eos = VppMplsRoute(
+            self,
+            3500,
+            1,
+            [
+                VppRoutePath(
+                    self.pg2.remote_ip4,
+                    self.pg2.sw_if_index,
+                    labels=[VppMplsLabel(3501)],
+                ),
+                VppRoutePath(
+                    self.pg3.remote_ip4,
+                    self.pg3.sw_if_index,
+                    labels=[VppMplsLabel(3502)],
+                ),
+            ],
+            is_multicast=1,
+        )
+        route_3500_eos.add_vpp_config()
+
+        route_3510_eos = VppMplsRoute(
+            self,
+            3510,
+            1,
+            [
+                VppRoutePath(
+                    self.pg2.remote_ip4,
+                    self.pg2.sw_if_index,
+                    labels=[VppMplsLabel(3511)],
+                )
+            ],
+        )
+        route_3510_eos.add_vpp_config()
+
+        self.assertEqual(dumped_is_multicast(0, 3500, 1), True)
+        self.assertEqual(dumped_is_multicast(0, 3510, 1), False)
+
     def test_6pe(self):
         """MPLS 6PE"""
 
