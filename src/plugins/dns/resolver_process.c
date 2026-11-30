@@ -17,10 +17,6 @@
 #include <vlibapi/api_helper_macros.h>
 
 int
-vnet_dns_response_to_reply (u8 * response,
-			    vl_api_dns_resolve_name_reply_t * rmp,
-			    u32 * min_ttlp);
-int
 vnet_dns_response_to_name (u8 * response,
 			   vl_api_dns_resolve_ip_reply_t * rmp,
 			   u32 * min_ttlp);
@@ -168,19 +164,34 @@ reply:
 	case DNS_API_PENDING_NAME_TO_IP:
 	  {
 	    vl_api_dns_resolve_name_reply_t *rmp;
+	    dns_resolve_name_t rn;
 	    regp = vl_api_client_index_to_registration (pr->client_index);
 	    if (regp == 0)
 	      continue;
 
-	    rmp = vl_msg_api_alloc (sizeof (*rmp));
+	    rmp = vl_msg_api_alloc_zero (sizeof (*rmp));
 	    rmp->_vl_msg_id =
 	      clib_host_to_net_u16 (VL_API_DNS_RESOLVE_NAME_REPLY
 				    + dm->msg_id_base);
 	    rmp->context = pr->client_context;
 	    min_ttl = ~0;
-	    rv = vnet_dns_response_to_reply (ep->dns_response, rmp, &min_ttl);
+	    clib_memset (&rn, 0, sizeof (rn));
+	    rv = vnet_dns_response_to_reply (ep->dns_response, &rn, &min_ttl);
 	    if (min_ttl != ~0)
 	      ep->expiration_time = now + min_ttl;
+	    if (rv == 0)
+	      {
+		if (ip_addr_version (&rn.address) == AF_IP4)
+		  {
+		    rmp->ip4_set = 1;
+		    ip_address_copy_addr (rmp->ip4_address, &rn.address);
+		  }
+		else
+		  {
+		    rmp->ip6_set = 1;
+		    ip_address_copy_addr (rmp->ip6_address, &rn.address);
+		  }
+	      }
 	    rmp->retval = clib_host_to_net_u32 (rv);
 	    vl_api_send_msg (regp, (u8 *) rmp);
 	  }
