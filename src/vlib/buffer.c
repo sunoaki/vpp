@@ -395,12 +395,17 @@ vlib_buffer_add_data (vlib_main_t * vm, u32 * buffer_index, void *data,
 	 in this buffer is only correct when computed in a signed type wide
 	 enough for any configured data size. Zero means exactly full, which
 	 simply gets a new chain link; negative means the buffer already
-	 overruns its data area. */
+	 overruns its data area. The pair must describe a window inside
+	 [-VLIB_BUFFER_PRE_DATA_SIZE, n_buffer_bytes): a current_data below the
+	 start of pre_data subtracts into a positive, seemingly roomy value while
+	 the copy destination lands before this buffer, which the bound on
+	 vlib_buffer_get_current only catches in a debug build. */
       n_left_this_buffer = (i64) n_buffer_bytes - b->current_data - b->current_length;
-      if (PREDICT_FALSE (n_left_this_buffer < 0))
+      if (PREDICT_FALSE ((signed) b->current_data < (signed) -VLIB_BUFFER_PRE_DATA_SIZE) ||
+	  PREDICT_FALSE (n_left_this_buffer < 0))
 	{
-	  clib_warning ("buffer 0x%x overruns its data area: current data %d, "
-			"length %d, data size %u",
+	  clib_warning ("buffer 0x%x data extent is outside the buffer: "
+			"current data %d, length %d, data size %u",
 			vlib_get_buffer_index (vm, b), b->current_data, b->current_length,
 			n_buffer_bytes);
 	  return 1;
