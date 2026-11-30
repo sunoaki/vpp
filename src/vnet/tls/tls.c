@@ -1591,21 +1591,70 @@ static const transport_proto_vft_t dtls_proto = {
   },
 };
 
+/* Slots that tls.c and tls_inlines.h call without a NULL check. An engine that
+ * leaves one of them unset registers successfully and turns into a NULL
+ * function pointer call on the first connection that reaches the slot, which
+ * is how the missing ctx_alloc_w_thread in tlsmbedtls stayed latent until
+ * listener allocation moved onto it.
+ *
+ * ctx_attach and ctx_detach are excluded: the mbedtls and picotls engines
+ * implement neither, so requiring them would reject both engines and disable
+ * TLS for them outright, which is a worse failure than the DTLS migration path
+ * that is their only caller. ctx_attribute, ctx_reinit_cachain and
+ * unformat_cfg are called behind a NULL test, and name only labels an engine;
+ * a missing one of those degrades the feature it serves instead of crashing,
+ * so they are not required here. */
+#define foreach_tls_engine_required_slot                                                           \
+  _ (ctx_alloc)                                                                                    \
+  _ (ctx_alloc_w_thread)                                                                           \
+  _ (ctx_free)                                                                                     \
+  _ (ctx_get)                                                                                      \
+  _ (ctx_get_w_thread)                                                                             \
+  _ (ctx_init_client)                                                                              \
+  _ (ctx_init_server)                                                                              \
+  _ (ctx_read)                                                                                     \
+  _ (ctx_write)                                                                                    \
+  _ (ctx_start_listen)                                                                             \
+  _ (ctx_stop_listen)                                                                              \
+  _ (ctx_transport_close)                                                                          \
+  _ (ctx_transport_reset)                                                                          \
+  _ (ctx_app_close)
+
+static const char *
+tls_engine_missing_slot (const tls_engine_vft_t *vft)
+{
+#define _(slot)                                                                                    \
+  if (!vft->slot)                                                                                  \
+    return #slot;
+  foreach_tls_engine_required_slot
+#undef _
+  {
+    return 0;
+  }
+}
+
 void
 tls_register_engine (const tls_engine_vft_t * vft, crypto_engine_type_t type)
 {
+  const char *missing_slot;
+
+  missing_slot = tls_engine_missing_slot (vft);
+  if (missing_slot)
+    {
+      /* Leave tls_vfts untouched so the engine is absent rather than half
+       * registered; callers then fail the endpoint with SESSION_E_NOCRYPTOENG
+       * instead of calling a NULL slot. */
+      clib_error_t *error =
+	clib_error_return (0,
+			   "tls engine %U (type %u) is missing the required %s slot, not "
+			   "registering it",
+			   format_crypto_engine, (u32) type, (u32) type, missing_slot);
+      clib_error_report (error);
+      return;
+    }
+
   vec_validate (tls_vfts, type);
   tls_vfts[type] = *vft;
-
-  /* Slots tls_inlines.h calls unconditionally. A missing one turns into a
-   * NULL call in the dataplane, so report it at init time instead. */
-  if (!vft->ctx_alloc || !vft->ctx_alloc_w_thread || !vft->ctx_free || !vft->ctx_get ||
-      !vft->ctx_get_w_thread || !vft->ctx_init_client || !vft->ctx_init_server || !vft->ctx_read ||
-      !vft->ctx_write || !vft->ctx_start_listen || !vft->ctx_stop_listen ||
-      !vft->ctx_transport_close || !vft->ctx_transport_reset || !vft->ctx_app_close)
-    clib_warning ("tls engine %u (%s) registered with a missing mandatory "
-		  "slot",
-		  (u32) type, vft->name ? vft->name : "unnamed");
 }
 
 static clib_error_t *
