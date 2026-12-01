@@ -71,6 +71,47 @@ det44_add_del_addr_to_fib (ip4_address_t * addr, u8 p_len, u32 sw_if_index,
 }
 
 /*
+ * A map's session table is allocated from the main heap and holds
+ * DET44_SES_PER_USER sessions for each of the map's 2^(32 - in_plen) inside
+ * addresses. A session is 24 bytes, so each inside address costs 24000 bytes
+ * and the table doubles every time the inside prefix loses a bit. The heap is
+ * sized once at startup by memory { main-heap-size } and defaults to 1G, and
+ * clib_mem_alloc_aligned reaches os_out_of_memory, which panics, when the
+ * heap cannot serve a request, so a table that does not fit takes vpp down
+ * instead of failing the command.
+ *
+ * Session tables are held for the life of their map, so the limit has to
+ * cover all of them at once: maps that each fit can still exhaust the heap
+ * together. The budget for the sum is half the main heap, which also caps a
+ * single map at that half and leaves the other half for everything else.
+ * The share follows the configured heap size, so raising main-heap-size
+ * raises the largest map that is accepted. With the default 1G heap the
+ * budget is 512M, which admits an inside prefix of 18 bits (375M) and
+ * refuses 17 bits (750M).
+ */
+#define DET44_MAP_SESSION_BYTES_SHIFT 1
+
+/* Heap size assumed for the budget before the main heap exists. vpp creates
+ * it in main() before any CLI or API handler can run, so this only keeps the
+ * shift below well defined; it equals the default main-heap-size. */
+#define DET44_MAP_ASSUMED_HEAP_BYTES (1ULL << 30)
+
+static u64
+det44_map_session_bytes_budget (void)
+{
+  clib_mem_heap_t *heap = clib_mem_main.main_heap;
+
+  return (heap ? clib_mem_get_heap_size (heap) : DET44_MAP_ASSUMED_HEAP_BYTES) >>
+	 DET44_MAP_SESSION_BYTES_SHIFT;
+}
+
+static u64
+det44_map_session_bytes (u8 in_plen)
+{
+  return ((u64) DET44_SES_PER_USER << (32 - in_plen)) * sizeof (snat_det_session_t);
+}
+
+/*
  * sharing_ratio is 2^(out_plen - in_plen) and ports_per_host is
  * (65535 - 1023) / sharing_ratio, so both prefix lengths have to be
  * ranged against each other before either division runs. An inside
@@ -80,11 +121,11 @@ det44_add_del_addr_to_fib (ip4_address_t * addr, u8 p_len, u32 sw_if_index,
  * past ip4_main.fib_masks, and a length below 2 shifts the signed
  * literal 1 by 31 or more.
  *
- * A map also sizes its session table from
- * DET44_SES_PER_USER * 2^(32 - in_plen), and snat_det_user_ses_offset
- * derives offsets into that table in u32, so the count has to stay
- * there. The range check above leaves in_plen in [2, 32] before the
- * count is computed.
+ * The session count is then bounded twice. snat_det_user_ses_offset
+ * returns the offset of a user's first session in u32, so the count has
+ * to stay below CLIB_U32_MAX for that arithmetic to name the whole table.
+ * Independently, the table has to fit the memory budget above, which
+ * det44_map_session_budget_check enforces on the add path.
  */
 static int
 det44_map_prefix_lengths_check (u8 in_plen, u8 out_plen)
@@ -105,6 +146,41 @@ det44_map_prefix_lengths_check (u8 in_plen, u8 out_plen)
       det44_log_err ("det44 map with in_plen %u out_plen %u sizes a session "
 		     "table a u32 offset cannot address",
 		     in_plen, out_plen);
+      return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
+    }
+
+  return 0;
+}
+
+/*
+ * A map's table is held until the map is deleted, so the budget covers the
+ * sum over every map rather than one table at a time: maps that each fit can
+ * still exhaust the heap together, and the first allocation that does not fit
+ * panics vpp. Only an add needs this. A delete frees its table, and any map
+ * that exists passed this check when it was added.
+ */
+static int
+det44_map_session_budget_check (u8 in_plen)
+{
+  det44_main_t *dm = &det44_main;
+  snat_det_map_t *mp;
+  u64 map_bytes, total, budget;
+
+  map_bytes = det44_map_session_bytes (in_plen);
+  budget = det44_map_session_bytes_budget ();
+  total = map_bytes;
+  pool_foreach (mp, dm->det_maps)
+    {
+      total += vec_bytes (mp->sessions);
+    }
+
+  if (total > budget)
+    {
+      det44_log_err ("det44 map with in_plen %u needs a %llu byte session table "
+		     "and brings the session tables to %llu bytes, above the %llu "
+		     "byte budget",
+		     in_plen, (unsigned long long) map_bytes, (unsigned long long) total,
+		     (unsigned long long) budget);
       return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
     }
 
@@ -164,6 +240,10 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
 
   if (is_add)
     {
+      rv = det44_map_session_budget_check (in_plen);
+      if (rv)
+	return rv;
+
       pool_get (dm->det_maps, mp);
       clib_memset (mp, 0, sizeof (*mp));
       mp->in_addr.as_u32 = in_cmp.as_u32;
@@ -173,9 +253,9 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
       mp->sharing_ratio = (1 << (32 - in_plen)) / (1 << (32 - out_plen));
       mp->ports_per_host = (65535 - 1023) / mp->sharing_ratio;
 
-      /* The check above admits a count up to CLIB_U32_MAX, which an int
-	 expression cannot hold, so the index is formed in u64 and only
-	 then narrowed by the vector code. */
+      /* The check above already bounded this count, so the index is formed
+	 in u64 to keep the shift and the expression that sizes the vector
+	 out of an int. */
       vec_validate_init_empty (mp->sessions, ((u64) DET44_SES_PER_USER << (32 - in_plen)) - 1,
 			       empty_snat_det_session);
     }
