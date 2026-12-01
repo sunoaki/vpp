@@ -64,9 +64,26 @@ create_fib_with_table_id (u32 table_id,
 {
     fib_table_t *fib_table;
     ip6_fib_t *v6_fib;
+    u8 need_barrier_sync = pool_get_will_expand (ip6_main.fibs);
+    vlib_main_t *vm = vlib_get_main ();
+
+    ASSERT (vm->thread_index == 0);
+
+    /*
+     * The data plane dereferences both pool bases per packet: ip6_main.fibs
+     * through fib_table_get() and ip6_main.v6_fibs through
+     * ip6_fib_table_lookup(). Stop the workers while either one grows.
+     */
+    need_barrier_sync += pool_get_will_expand (ip6_main.v6_fibs);
+
+    if (need_barrier_sync)
+        vlib_worker_thread_barrier_sync (vm);
 
     pool_get(ip6_main.fibs, fib_table);
     pool_get_aligned(ip6_main.v6_fibs, v6_fib, CLIB_CACHE_LINE_BYTES);
+
+    if (need_barrier_sync)
+        vlib_worker_thread_barrier_release (vm);
 
     clib_memset(fib_table, 0, sizeof(*fib_table));
     clib_memset(v6_fib, 0, sizeof(*v6_fib));
