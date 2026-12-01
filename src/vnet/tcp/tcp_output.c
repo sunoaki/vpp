@@ -1098,7 +1098,8 @@ tcp_send_window_update_ack (tcp_connection_t * tc)
  * @param[out] b	pointer to buffer allocated
  *
  * @return 	the number of bytes in the segment or 0 if buffer cannot be
- * 		allocated or no data available
+ * 		allocated, no data available or the buffers are too small to
+ * 		hold the transport header budget
  */
 static int
 tcp_prepare_segment (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
@@ -1116,6 +1117,13 @@ tcp_prepare_segment (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
    * Prepare options
    */
   tc->snd_opts_len = tcp_make_options (tc, &tc->snd_opts, tc->state);
+
+  /* Buffers must leave room for the transport header budget on top of
+   * their data. At or below it, the first dequeue below is sized from a
+   * subtraction that is zero or wraps to a huge value, so refuse to send
+   * rather than compute with it. */
+  if (PREDICT_FALSE (bytes_per_buffer <= TRANSPORT_MAX_HDRS_LEN))
+    return 0;
 
   /*
    * Allocate and fill in buffer(s)
