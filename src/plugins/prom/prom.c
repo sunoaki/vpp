@@ -124,8 +124,11 @@ dump_name_vector (stat_segment_data_t *res, u8 *s, u8 used_only)
   return s;
 }
 
-static u8 *
-scrape_stats_segment (u8 *s, u8 **patterns, u8 used_only)
+/* Returns 0 on a successful scrape, -1 when the segment could not be read.
+   The body is written through *out; an empty successful body legitimately
+   leaves *out NULL, so the pointer value is never the status. */
+static int
+scrape_stats_segment (u8 **out, u8 *s, u8 **patterns, u8 used_only)
 {
   stat_segment_data_t *res;
   static u32 *stats = 0;
@@ -143,7 +146,7 @@ retry:
 	{
 	  clib_warning ("stat segment dump failed after %u attempts", attempts);
 	  vec_free (stats);
-	  return 0;
+	  return -1;
 	}
       vec_free (stats);
       stats = stat_segment_ls (patterns);
@@ -184,7 +187,8 @@ retry:
   stat_segment_data_free (res);
   vec_free (stats);
 
-  return s;
+  *out = s;
+  return 0;
 }
 
 /* Set when the last generation failed and pm->stats still holds the previous
@@ -242,8 +246,9 @@ prom_scraper_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 	  break;
 	case PROM_SCRAPER_EVT_RUN:
 	  {
-	    u8 *stats = scrape_stats_segment (prom_stats_spare, pm->stats_patterns, pm->used_only);
-	    if (stats)
+	    u8 *stats = 0;
+	    if (scrape_stats_segment (&stats, prom_stats_spare, pm->stats_patterns,
+				      pm->used_only) == 0)
 	      {
 		/* Publish the new body, then park the previous one as the next
 		 * work buffer instead of freeing it under a reader. */
