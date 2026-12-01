@@ -541,6 +541,16 @@ quic_udp_session_migrate_callback (session_t * s, session_handle_t new_sh)
   quic_transfer_connection (ctx->c_c_index, new_thread);
 }
 
+static_always_inline quic_ctx_t *
+quic_ctx_get_if_valid (u32 ctx_index, clib_thread_index_t thread_index)
+{
+  quic_worker_ctx_t *wrk_ctx = quic_wrk_ctx_get (&quic_main, thread_index);
+
+  if (pool_is_free_index (wrk_ctx->ctx_pool, ctx_index))
+    return 0;
+  return pool_elt_at_index (wrk_ctx->ctx_pool, ctx_index);
+}
+
 int
 quic_udp_session_accepted_callback (session_t * udp_session)
 {
@@ -550,8 +560,15 @@ quic_udp_session_accepted_callback (session_t * udp_session)
   session_t *udp_listen_session;
   clib_thread_index_t thread_index = vlib_get_thread_index ();
 
-  udp_listen_session =
-    listen_session_get_from_handle (udp_session->listener_handle);
+  /* The listener may already be gone: quic_stop_listen () unlistens the UDP
+   * session and frees both the listen session and its ctx, while an accept
+   * event queued on this worker can still be dispatched afterwards. */
+  udp_listen_session = session_get_from_handle_if_valid (udp_session->listener_handle);
+  if (PREDICT_FALSE (!udp_listen_session))
+    {
+      QUIC_DBG (2, "Rejecting UDP 0x%lx, listener session is gone", session_handle (udp_session));
+      return -1;
+    }
 
   ctx_index = quic_ctx_alloc (&quic_main, thread_index);
   ctx = quic_ctx_get (ctx_index, thread_index);
@@ -562,8 +579,17 @@ quic_udp_session_accepted_callback (session_t * udp_session)
   QUIC_DBG (2, "ACCEPTED UDP 0x%lx, listener %u", ctx->udp_session_handle,
 	    udp_listen_session->opaque);
   ctx->listener_ctx_id = udp_listen_session->opaque;
-  lctx = quic_ctx_get (udp_listen_session->opaque,
-		       udp_listen_session->thread_index);
+  lctx = quic_ctx_get_if_valid (ctx->listener_ctx_id, udp_listen_session->thread_index);
+  /* A freed slot is already caught above by the handle check; a slot reused by
+   * a different listener is caught by the session handle it records. */
+  if (PREDICT_FALSE (!lctx || !quic_ctx_is_listener (lctx) ||
+		     lctx->udp_session_handle != session_handle (udp_listen_session)))
+    {
+      QUIC_DBG (2, "Rejecting UDP 0x%lx, listener ctx %u is gone", ctx->udp_session_handle,
+		ctx->listener_ctx_id);
+      quic_ctx_free (&quic_main, ctx);
+      return -1;
+    }
   ctx->udp_is_ip4 = lctx->c_is_ip4;
   ctx->parent_app_id = lctx->parent_app_id;
   ctx->connection_timeout = lctx->connection_timeout;
