@@ -44,6 +44,10 @@
 #include <vppinfra/error.h>
 #include <vppinfra/elog.h>
 
+/* A segment list is reported through vl_api_srv6_sid_list_t, whose sids array
+ * holds this many entries, so a longer list can never be dumped. */
+#define SR_POLICY_MAX_SEGMENT_SIDS 16
+
 /**
  * @brief SR policy rewrite trace
  */
@@ -1050,6 +1054,21 @@ sr_policy_command_fn (vlib_main_t * vm, unformat_input_t * input,
 
   if (!policy_set)
     return clib_error_return (0, "No SR policy BSID or index specified");
+
+  /* create_sl stores the vector as-is, while the binary API reports a segment
+   * list through vl_api_srv6_sid_list_t, which holds at most
+   * SR_POLICY_MAX_SEGMENT_SIDS SIDs. Refuse a longer list on the two paths
+   * that install one, before any policy or segment list is created. */
+  if ((is_add || (is_mod && operation == 1)) && vec_len (segments) > SR_POLICY_MAX_SEGMENT_SIDS)
+    {
+      u32 num_sids = vec_len (segments);
+
+      vec_free (segments);
+      return clib_error_return (0,
+				"A Segment List holds at most %u SIDs "
+				"(%u specified)",
+				SR_POLICY_MAX_SEGMENT_SIDS, num_sids);
+    }
 
   if (is_add)
     {
