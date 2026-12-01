@@ -2822,7 +2822,7 @@ ip6_hbh_unregister_option (u8 option)
   bool found = false;
   for (i = 0; i < 256; i++)
     {
-      if (hm->options[option])
+      if (hm->options[i])
 	{
 	  found = true;
 	  break;
