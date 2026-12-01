@@ -174,8 +174,21 @@ ip6_hbh_ioam_proof_of_transit_pop_handler (vlib_buffer_t *b, ip6_header_t *ip,
   int rv = 0;
   pot_profile *pot_profile = 0;
   u8 result = 0;
+  u8 *buffer_end = vlib_buffer_get_current (b) + b->current_length;
 
   pot0 = (ioam_pot_option_t *) opt0;
+
+  /*
+   * The pop scan bounds the option's declared length, not the size of the
+   * structure below, so a shortened option reaches this point with random and
+   * cumulative outside its declared data.
+   */
+  if (PREDICT_FALSE (!ioam_option_holds_struct (opt0, opt0->length, buffer_end, sizeof (*pot0))))
+    {
+      ip6_ioam_stats_increment_counter (IP6_IOAM_POT_TRUNCATED, 1);
+      return (-1);
+    }
+
   random = clib_net_to_host_u64(pot0->random);
   cumulative = clib_net_to_host_u64(pot0->cumulative);
   pot_profile = pot_profile_get_active();

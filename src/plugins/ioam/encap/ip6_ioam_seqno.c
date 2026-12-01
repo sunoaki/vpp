@@ -67,9 +67,22 @@ ioam_seqno_decap_handler (vlib_buffer_t *b, ip6_header_t *ip,
   ioam_e2e_option_t * e2e;
   int rv = 0;
   ioam_seqno_data *data;
+  u8 *buffer_end = vlib_buffer_get_current (b) + b->current_length;
 
-  data = ioam_e2ec_get_seqno_data_from_flow_ctx(opaque_index);
   e2e = (ioam_e2e_option_t *) opt;
+
+  /*
+   * The pop scan bounds the option's declared length, not the size of the
+   * structure the handler reads, so a shortened option reaches here with
+   * e2e_data outside its data.
+   */
+  if (PREDICT_FALSE (!ioam_option_holds_struct (opt, opt->length, buffer_end, sizeof (*e2e))))
+    {
+      ioam_e2e_stats_increment_counter (IOAM_E2E_TRUNCATED, 1);
+      return (-1);
+    }
+
+  data = ioam_e2ec_get_seqno_data_from_flow_ctx (opaque_index);
   ioam_analyze_seqno(&data->seqno_rx,
                      (u64) clib_net_to_host_u32(e2e->e2e_hdr.e2e_data));
 
