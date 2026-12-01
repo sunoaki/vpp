@@ -654,10 +654,10 @@ int vnet_vxlan_add_del_tunnel
 	}
 
       vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, t->hw_if_index);
-      if (hw->dev_class_index == vxlan_device_class.index)
-	vnet_delete_hw_interface (vnm, t->hw_if_index);
-      else
+      if (hw->hw_class_index == ethernet_hw_interface_class.index)
 	ethernet_delete_interface (vnm, t->hw_if_index);
+      else
+	vnet_delete_hw_interface (vnm, t->hw_if_index);
       hash_unset (vxm->instance_used, t->user_instance);
 
       fib_node_deinit (&t->node);
