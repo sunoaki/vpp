@@ -594,20 +594,77 @@ dtls_migrate_abort_rpc (void *arg)
   session_transport_cleanup (new_s);
 }
 
+/* Report a failed dtls connect and retire the half-open that the application
+ * holds as its connect handle.
+ *
+ * The half-open names this context by its connection index, and the
+ * SESSION_CTRL_EVT_MIGRATED handler frees the udp session as soon as the
+ * migration callback returns. Mark the half-open the way a completed migration
+ * does, then delete it: a detach that races the queued cleanup finds either a
+ * migration in progress (its terminal branch does not free the context) or no
+ * entry at all, never a live half-open naming a recycled tls context. The
+ * half-open belongs to the connecting application, so its deletion reaches that
+ * application's cleanup callback and not this context. */
+typedef struct dtls_migrate_fail_args_
+{
+  transport_connection_t tc;
+  u32 app_wrk_index;
+  u32 api_context;
+} dtls_migrate_fail_args_t;
+
+static void
+dtls_migrate_fail (void *arg)
+{
+  dtls_migrate_fail_args_t *args = arg;
+  app_worker_t *app_wrk;
+
+  ASSERT (vlib_get_thread_index () == transport_cl_thread ());
+
+  session_half_open_migrate_notify (&args->tc);
+  session_half_open_delete_notify (&args->tc);
+
+  app_wrk = app_worker_get_if_valid (args->app_wrk_index);
+  if (app_wrk)
+    app_worker_connect_notify (app_wrk, 0, SESSION_E_NOSUPPORT, args->api_context);
+
+  clib_mem_free (args);
+}
+
+/* The abort branch runs on the control thread, inside the migration callback,
+ * and the attach branch runs on the new worker; carry the app handles and the
+ * connection copy so the control thread can retire the half-open after the
+ * caller has moved on. */
+static void
+dtls_migrate_fail_on_cl_thread (tls_ctx_t *ctx)
+{
+  dtls_migrate_fail_args_t *args = clib_mem_alloc (sizeof (*args));
+
+  args->tc = ctx->connection;
+  args->app_wrk_index = ctx->parent_app_wrk_index;
+  args->api_context = ctx->parent_app_api_context;
+
+  if (vlib_get_thread_index () == transport_cl_thread ())
+    dtls_migrate_fail (args);
+  else
+    session_send_rpc_evt_to_thread_force (transport_cl_thread (), dtls_migrate_fail, args);
+}
+
 /* Terminate a dtls session whose context cannot be handed to another thread,
  * instead of migrating it. Called on the thread that owns the session.
  *
  * dtls_connect () and tls_start_listen () already refuse an engine that
  * registers no ctx_detach/ctx_attach, so this only guards an engine registered
- * without them. Dropping the session is the deterministic outcome: the new
- * thread's session clone and this context go away, and the failure is logged
- * with the engine that caused it. */
+ * without them. The migration cannot complete: the new thread's session clone
+ * and this context are dropped, the half-open the application holds as its
+ * connect handle is retired, and the application is told the connect failed. */
 static void
 dtls_migrate_abort (tls_ctx_t *ctx, session_handle_t new_sh)
 {
   clib_warning ("dtls session 0x%lx engine %U cannot detach its context for "
 		"migration to 0x%lx, dropping the session",
 		ctx->tls_session_handle, format_crypto_engine, (u32) ctx->tls_ctx_engine, new_sh);
+
+  dtls_migrate_fail_on_cl_thread (ctx);
 
   /* The session clone prepared on the new thread holds the migrated udp
    * connection and its local port. Drop it on the thread that owns it. */
@@ -634,11 +691,15 @@ dtls_migrate_ctx (void *arg)
       /* tls_ctx_detach only hands over a context when the engine registers
        * both slots, so this needs an engine that detaches but does not
        * attach. There is no way to free an engine-owned detached copy, so
-       * drop the session clone and log instead of installing a handle that
-       * does not resolve. */
+       * log and drop it instead of installing a handle that does not
+       * resolve. The half-open the application holds as its connect handle
+       * is terminated and the application told the connect failed: the
+       * detach already released the original context slot, so leaving the
+       * half-open alive would let a later cleanup free a recycled one. */
       clib_warning ("dtls session 0x%lx engine %U cannot attach the migrated "
 		    "context, dropping the migration",
 		    tls_session_handle, format_crypto_engine, (u32) ctx->tls_ctx_engine);
+      dtls_migrate_fail_on_cl_thread (ctx);
       dtls_migrate_abort_rpc (uword_to_pointer (tls_session_handle, void *));
       return;
     }
