@@ -232,13 +232,16 @@ def check_patchset():
     oldcrcs = {}
     newcrcs = {}
     for filename in files:
-        # Ignore files that have version < 1.0.0
-        _ = crc_from_apigen(None, filename)
-        # Ignore removed files
-        if isinstance(_, set) == 0:
-            if isinstance(_, set) == 0 and _["_version"]["major"] == "0":
+        new_file_crcs = crc_from_apigen(None, filename)
+        # A set means the file no longer exists on disk, so only its CRCs at
+        # the revision are collected, below, and the removal is reported
+        if not isinstance(new_file_crcs, set):
+            # Ignore files that have version < 1.0.0. A file without a version
+            # directive reports the int 0 rather than "0", and is still checked
+            version = new_file_crcs.get("_version", {}).get("major")
+            if version == "0":
                 continue
-            newcrcs.update(_)
+            newcrcs.update(new_file_crcs)
 
         oldcrcs.update(crc_from_apigen(revision, filename))
 
