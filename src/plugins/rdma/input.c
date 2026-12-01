@@ -945,15 +945,17 @@ rdma_device_mlx5dv_l3_validate_and_swap_bc (rdma_per_thread_data_t *ptd, int n_r
 }
 
 static_always_inline u32
-rdma_device_mlx5dv_fast_input (vlib_main_t * vm, rdma_rxq_t * rxq,
-			       vlib_buffer_t ** bufs,
-			       u32 qs_mask, vlib_buffer_t * bt,
-			       u32 * to_next, u32 n_rx_segs, u32 * bc,
-			       u32 bc_mask)
+rdma_device_mlx5dv_fast_input (vlib_main_t *vm, vlib_node_runtime_t *node, rdma_rxq_t *rxq,
+			       vlib_buffer_t **bufs, u32 qs_mask, vlib_buffer_t *bt, u32 *to_next,
+			       u32 n_rx_segs, u32 *bc, u32 bc_mask, int *n_rx_packets)
 {
   vlib_buffer_t **b = bufs;
   u32 n_left = n_rx_segs;
   u32 n_rx_bytes = 0;
+  u32 buf_sz = rxq->buf_sz;
+  u32 n_dropped = 0;
+  u32 *bi = to_next;
+  u32 *bi_next = to_next;
   vlib_buffer_copy_indices_from_ring (to_next, rxq->bufs,
 				      rxq->head & qs_mask, rxq->size,
 				      n_rx_segs);
@@ -961,6 +963,14 @@ rdma_device_mlx5dv_fast_input (vlib_main_t * vm, rdma_rxq_t * rxq,
   vlib_get_buffers (vm, to_next, bufs, n_rx_segs);
   while (n_left >= 8)
     {
+      /* Each completion here covers exactly one buffer: one buffer per WQE in
+       * legacy single-segment mode, one stride in striding mode. rxq->buf_sz
+       * is that buffer's capacity, so a larger byte count cannot be
+       * represented. Fall through to the scalar loop, which drops it. */
+      if (PREDICT_FALSE ((bc[0] & bc_mask) > buf_sz || (bc[1] & bc_mask) > buf_sz ||
+			 (bc[2] & bc_mask) > buf_sz || (bc[3] & bc_mask) > buf_sz))
+	break;
+
       clib_prefetch_store (b[4]);
       vlib_buffer_copy_template (b[0], &bt->template);
       n_rx_bytes += b[0]->current_length = bc[0] & bc_mask;
@@ -976,15 +986,36 @@ rdma_device_mlx5dv_fast_input (vlib_main_t * vm, rdma_rxq_t * rxq,
       /* next */
       bc += 4;
       b += 4;
+      bi += 4;
+      bi_next += 4;
       n_left -= 4;
     }
   while (n_left)
     {
       vlib_buffer_copy_template (b[0], &bt->template);
-      n_rx_bytes += b[0]->current_length = bc[0] & bc_mask;
+
+      if (PREDICT_FALSE ((bc[0] & bc_mask) > buf_sz))
+	{
+	  /* Drop it and return the buffer to the pool instead of publishing
+	   * a length the data segment cannot hold. */
+	  vlib_error_count (vm, node->node_index, RDMA_INPUT_ERROR_COMPLETION_TOO_LONG, 1);
+	  vlib_buffer_free_no_next (vm, bi, 1);
+	  (*n_rx_packets)--;
+	  n_dropped++;
+	}
+      else
+	{
+	  n_rx_bytes += b[0]->current_length = bc[0] & bc_mask;
+	  /* Slide accepted indices down over any dropped slot. */
+	  if (n_dropped)
+	    bi_next[0] = bi[0];
+	  bi_next++;
+	}
+
       /* next */
       bc++;
       b++;
+      bi++;
       n_left--;
     }
   return n_rx_bytes;
@@ -1084,12 +1115,10 @@ rdma_device_legacy_rq_fix_chain_one (vlib_main_t *vm, rdma_rxq_t *rxq, vlib_buff
 }
 
 static_always_inline u32
-rdma_device_mlx5dv_striding_rq_input (vlib_main_t * vm,
-				      rdma_per_thread_data_t * ptd,
-				      rdma_rxq_t * rxq,
-				      vlib_buffer_t * bt, u32 * to_next,
-				      int n_rx_segs, int *n_rx_packets,
-				      u32 * bc, int slow_path_needed)
+rdma_device_mlx5dv_striding_rq_input (vlib_main_t *vm, vlib_node_runtime_t *node,
+				      rdma_per_thread_data_t *ptd, rdma_rxq_t *rxq,
+				      vlib_buffer_t *bt, u32 *to_next, int n_rx_segs,
+				      int *n_rx_packets, u32 *bc, int slow_path_needed)
 {
   u32 mask = rxq->size - 1;
   u32 n_rx_bytes = 0;
@@ -1097,8 +1126,8 @@ rdma_device_mlx5dv_striding_rq_input (vlib_main_t * vm,
     {
       vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
       n_rx_bytes +=
-	rdma_device_mlx5dv_fast_input (vm, rxq, bufs, mask, bt, to_next,
-				       n_rx_segs, bc, CQE_BC_BYTE_COUNT_MASK);
+	rdma_device_mlx5dv_fast_input (vm, node, rxq, bufs, mask, bt, to_next, n_rx_segs, bc,
+				       CQE_BC_BYTE_COUNT_MASK, n_rx_packets);
     }
   else				/* Slow path with multiseg */
     {
@@ -1246,11 +1275,8 @@ rdma_device_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  slow_path_needed =
 	    rdma_device_mlx5dv_striding_rq_parse_bc (n_rx_packets,
 						     &n_rx_segs, bc);
-	  n_rx_bytes =
-	    rdma_device_mlx5dv_striding_rq_input (vm, ptd, rxq, &bt,
-						  to_next, n_rx_segs,
-						  &n_rx_packets, bc,
-						  slow_path_needed);
+	  n_rx_bytes = rdma_device_mlx5dv_striding_rq_input (
+	    vm, node, ptd, rxq, &bt, to_next, n_rx_segs, &n_rx_packets, bc, slow_path_needed);
 	}
       else
 	{
@@ -1259,8 +1285,8 @@ rdma_device_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	    n_rx_bytes = rdma_device_mlx5dv_legacy_rq_input (vm, rxq, bufs, mask, &bt, to_next,
 							     n_rx_packets, bc);
 	  else
-	    n_rx_bytes = rdma_device_mlx5dv_fast_input (vm, rxq, bufs, mask, &bt, to_next,
-							n_rx_packets, bc, ~0);
+	    n_rx_bytes = rdma_device_mlx5dv_fast_input (vm, node, rxq, bufs, mask, &bt, to_next,
+							n_rx_packets, bc, ~0, &n_rx_packets);
 	}
 
       /* Reset L4 checksum flags on bt to avoid leaking into next poll. */
