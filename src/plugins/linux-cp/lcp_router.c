@@ -818,6 +818,33 @@ lcp_router_link_sync_end (void)
   LCP_ROUTER_INFO ("End synchronization of interface configurations");
 }
 
+/*
+ * Record sw_if_index in fib_index_to_sw_if_index_to_bool, the set of
+ * interfaces an IPv4 flush has to consider, grouped by the table each one is
+ * bound to.
+ *
+ * fib_table_get_index_for_sw_if_index() reports ~0 for an interface that is
+ * not bound to any table: one that is not yet mapped, or one that has been
+ * deleted and had its binding erased. A table index of ~0 would make the outer
+ * vector cover 0xFFFFFFFF entries, so such an interface carries no route to
+ * flush and is skipped. The interface index itself is a valid sw_if_index by
+ * construction, and vec_validate_init_empty() grows the inner vector to cover
+ * it.
+ */
+static void
+lcp_router_link_down_flush_set_add (u32 ***fib_index_to_sw_if_index_to_bool, u32 sw_if_index)
+{
+  u32 fib_index;
+
+  fib_index = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4, sw_if_index);
+  if (~0 == fib_index)
+    return;
+
+  vec_validate_init_empty ((*fib_index_to_sw_if_index_to_bool), fib_index, NULL);
+  vec_validate_init_empty ((*fib_index_to_sw_if_index_to_bool)[fib_index], sw_if_index, false);
+  (*fib_index_to_sw_if_index_to_bool)[fib_index][sw_if_index] = true;
+}
+
 static clib_error_t *
 lcp_router_link_up_down (vnet_main_t *vnm, u32 hw_if_index, u32 flags)
 {
@@ -857,25 +884,13 @@ lcp_router_link_up_down (vnet_main_t *vnm, u32 hw_if_index, u32 flags)
       u32 id, sw_if_index;
       lcp_router_table_t *nlt;
 
-      fib_index = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4,
-						       hi->sw_if_index);
-
-      vec_validate_init_empty (fib_index_to_sw_if_index_to_bool, fib_index,
-			       NULL);
-      vec_validate_init_empty (fib_index_to_sw_if_index_to_bool[fib_index],
-			       hi->sw_if_index, false);
-      fib_index_to_sw_if_index_to_bool[fib_index][hi->sw_if_index] = true;
+      lcp_router_link_down_flush_set_add (&fib_index_to_sw_if_index_to_bool, hi->sw_if_index);
 
       /* clang-format off */
       hash_foreach (id, sw_if_index, hi->sub_interface_sw_if_index_by_id,
       ({
-	fib_index = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4,
-							 sw_if_index);
-	vec_validate_init_empty (fib_index_to_sw_if_index_to_bool, fib_index,
-				 NULL);
-	vec_validate_init_empty (fib_index_to_sw_if_index_to_bool[fib_index],
-				 sw_if_index, false);
-	fib_index_to_sw_if_index_to_bool[fib_index][sw_if_index] = true;
+	lcp_router_link_down_flush_set_add (&fib_index_to_sw_if_index_to_bool,
+					    sw_if_index);
       }));
       /* clang-format on */
 
