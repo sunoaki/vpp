@@ -411,6 +411,7 @@ Example at encapsulating or transit node:
     Pkts with ip6 hop-by-hop POT options but no profile set - 0
     Pkts with POT in Policy - 0
     Pkts with POT out of Policy - 0
+    Pkts with a POT option shorter than the POT header - 0
 
 Example at decapsulating/verification node:
 
@@ -421,6 +422,7 @@ Example at decapsulating/verification node:
     Pkts with ip6 hop-by-hop POT options but no profile set - 0
     Pkts with POT in Policy - 54
     Pkts with POT out of Policy - 0
+    Pkts with a POT option shorter than the POT header - 0
 
 -  Tracing - enable trace of IPv6 packets to view the data inserted and
    collected.
