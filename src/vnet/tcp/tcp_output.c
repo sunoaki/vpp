@@ -302,9 +302,13 @@ tcp_update_burst_snd_vars (tcp_connection_t * tc)
   tc->snd_opts_len = tcp_make_options (tc, &tc->snd_opts,
 				       TCP_STATE_ESTABLISHED);
 
-  /* XXX check if MTU has been updated */
-  tc->snd_mss = clib_min (tc->mss, tc->rcv_opts.mss) - tc->snd_opts_len;
-  ASSERT (tc->snd_mss > 0);
+  /* XXX check if MTU has been updated. The value is floored at one byte,
+   * because snd_mss is a divisor in the session tx path and a zero divisor
+   * traps. tcp_init_mss() floors rcv_opts.mss but not tc->mss, and both can
+   * still reach a value below the option set: a configured mtu smaller than
+   * the floor is kept as tc->mss, and a retransmitted SYN re-parses
+   * rcv_opts.mss (tcp_input.c). A value at or above the floor is unchanged. */
+  tc->snd_mss = clib_max (clib_min (tc->mss, tc->rcv_opts.mss) - tc->snd_opts_len, 1);
 
   tcp_options_write (wrk->cached_opts, &tc->snd_opts);
 
