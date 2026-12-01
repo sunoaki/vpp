@@ -480,6 +480,13 @@ lisp_gpe_remove_iface (lisp_gpe_main_t * lgm, u32 hi_index, u32 dp_table,
   hash_unset (tuns->vni_by_sw_if_index, hi->sw_if_index);
 }
 
+/*
+ * The per-interface unicast FIB slot is owned by fib_table_bind: it pairs
+ * each write with the FIB_SOURCE_INTERFACE lock on the table it stores, and
+ * releases that lock when it overwrites the slot. Writing the slot here
+ * under FIB_SOURCE_LISP alone would leave a table locked in it that the
+ * next bind unlocks under FIB_SOURCE_INTERFACE.
+ */
 static void
 lisp_gpe_iface_set_table (u32 sw_if_index, u32 table_id)
 {
@@ -487,12 +494,12 @@ lisp_gpe_iface_set_table (u32 sw_if_index, u32 table_id)
 
   fib_index = fib_table_find_or_create_and_lock (FIB_PROTOCOL_IP4, table_id,
 						 FIB_SOURCE_LISP);
-  ip4_main.fib_index_by_sw_if_index[sw_if_index] = fib_index;
+  fib_table_bind (FIB_PROTOCOL_IP4, sw_if_index, fib_index);
   ip4_sw_interface_enable_disable (sw_if_index, 1);
 
   fib_index = fib_table_find_or_create_and_lock (FIB_PROTOCOL_IP6, table_id,
 						 FIB_SOURCE_LISP);
-  ip6_main.fib_index_by_sw_if_index[sw_if_index] = fib_index;
+  fib_table_bind (FIB_PROTOCOL_IP6, sw_if_index, fib_index);
   ip6_sw_interface_enable_disable (sw_if_index, 1);
 }
 
@@ -618,6 +625,13 @@ lisp_gpe_del_l3_iface (lisp_gpe_main_t * lgm, u32 vni, u32 table_id)
   ip4_sw_interface_enable_disable (hi->sw_if_index, 0);
   ip6_sw_interface_enable_disable (hi->sw_if_index, 0);
   lisp_gpe_tenant_del_default_routes (table_id);
+
+  /*
+   * Drop the binding last, while the table still exists: the bind took the
+   * interface's FIB_SOURCE_INTERFACE lock on it, and this releases it.
+   */
+  fib_table_bind (FIB_PROTOCOL_IP4, hi->sw_if_index, 0);
+  fib_table_bind (FIB_PROTOCOL_IP6, hi->sw_if_index, 0);
 }
 
 /**
