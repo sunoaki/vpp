@@ -79,8 +79,13 @@ static replicate_t *
 replicate_alloc_i (void)
 {
     replicate_t *rep;
+    vlib_main_t *vm;
+    u8 did_barrier_sync;
 
+    dpo_pool_barrier_sync (vm, replicate_pool, did_barrier_sync);
     pool_get_aligned(replicate_pool, rep, CLIB_CACHE_LINE_BYTES);
+    dpo_pool_barrier_release (vm, did_barrier_sync);
+
     clib_memset(rep, 0, sizeof(*rep));
 
     vlib_validate_combined_counter(&(replicate_main.repm_counters),
