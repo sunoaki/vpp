@@ -235,6 +235,7 @@ retry:
   if (SFLOWUS_send (ust) < 0)
     smp->csample_send_drops++;
   smp->csample_send++;
+  return 0;
 }
 
 static u32
