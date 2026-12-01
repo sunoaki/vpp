@@ -144,6 +144,10 @@ vlib_node_runtime_update (vlib_main_t * vm, u32 node_index, u32 next_index)
   next_node = vlib_get_node (vm, node->next_nodes[next_index]);
   nf = nm->next_frames + r->next_frame_index + next_index;
   nf->node_runtime_index = next_node->runtime_index;
+  if (next_node->flags & VLIB_NODE_FLAG_FRAME_NO_FREE_AFTER_DISPATCH)
+    nf->flags |= VLIB_FRAME_NO_FREE_AFTER_DISPATCH;
+  else
+    nf->flags &= ~VLIB_FRAME_NO_FREE_AFTER_DISPATCH;
 
   vlib_worker_thread_node_runtime_update ();
 }
@@ -681,6 +685,7 @@ vlib_register_all_static_nodes (vlib_main_t * vm)
 
   static vlib_node_registration_t null_node_reg = {
     .function = null_node_fn,
+    .flags = VLIB_NODE_FLAG_FRAME_NO_FREE_AFTER_DISPATCH,
     .vector_size = sizeof (u32),
     .n_errors = 1,
     .error_strings = null_node_error_strings,
