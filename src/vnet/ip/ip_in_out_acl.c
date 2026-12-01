@@ -120,6 +120,17 @@ static char *ip_outacl_error_strings[] = {
 #undef _
 };
 
+/* An interface past the last slot the set-tables path has grown carries no
+   table: report it as ~0 so the caller skips the table dereference. */
+static_always_inline u32
+ip_in_out_acl_table_index (const u32 *table_index_by_sw_if_index, u32 sw_if_index)
+{
+  if (PREDICT_FALSE (sw_if_index >= vec_len (table_index_by_sw_if_index)))
+    return ~0;
+
+  return table_index_by_sw_if_index[sw_if_index];
+}
+
 static_always_inline void
 ip_in_out_acl_inline_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 			    vlib_buffer_t **b, u16 *next, u32 n_left, u32 *hits__, u32 *misses__,
@@ -134,11 +145,11 @@ ip_in_out_acl_inline_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_fra
   u32 misses = 0;
   u32 chain_hits = 0;
   u32 n_next_nodes = node->n_next_nodes;
-  u8 *h[4];
+  u8 *h[4] = { 0, 0 };
   u32 sw_if_index[4];
   u32 table_index[4];
   vnet_classify_table_t *t[4] = { 0, 0 };
-  u32 hash[4];
+  u32 hash[4] = { 0, 0 };
 
   /* calculate hashes for b[0] & b[1] */
   if (n_left >= 2)
@@ -149,49 +160,61 @@ ip_in_out_acl_inline_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_fra
       sw_if_index[2] = ~0 == way ? 0 : vnet_buffer (b[0])->sw_if_index[way];
       sw_if_index[3] = ~0 == way ? 0 : vnet_buffer (b[1])->sw_if_index[way];
 
-      table_index[2] = table_index_by_sw_if_index[sw_if_index[2]];
-      table_index[3] = table_index_by_sw_if_index[sw_if_index[3]];
-
-      t[2] = pool_elt_at_index (tables, table_index[2]);
-      t[3] = pool_elt_at_index (tables, table_index[3]);
-
-      if (t[2]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	h[2] = (void *) vlib_buffer_get_current (b[0]) + t[2]->current_data_offset;
-      else
-	h[2] = b[0]->data;
-
-      if (t[3]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	h[3] = (void *) vlib_buffer_get_current (b[1]) + t[3]->current_data_offset;
-      else
-	h[3] = b[1]->data;
+      table_index[2] = ip_in_out_acl_table_index (table_index_by_sw_if_index, sw_if_index[2]);
+      table_index[3] = ip_in_out_acl_table_index (table_index_by_sw_if_index, sw_if_index[3]);
 
       if (is_output)
 	{
 	  /* Save the rewrite length, since we are using the l2_classify struct */
 	  vnet_buffer (b[0])->l2.l2_len = vnet_buffer (b[0])->ip.save_rewrite_length;
-	  /* advance the match pointer so the matching happens on IP header */
-	  h[2] += vnet_buffer (b[0])->l2.l2_len;
-
-	  /* Save the rewrite length, since we are using the l2_classify struct */
 	  vnet_buffer (b[1])->l2.l2_len = vnet_buffer (b[1])->ip.save_rewrite_length;
-	  /* advance the match pointer so the matching happens on IP header */
-	  h[3] += vnet_buffer (b[1])->l2.l2_len;
 	}
 
-      hash[2] = vnet_classify_hash_packet_inline (t[2], (u8 *) h[2]);
-      hash[3] = vnet_classify_hash_packet_inline (t[3], (u8 *) h[3]);
+      if (PREDICT_TRUE (table_index[2] != ~0))
+	{
+	  t[2] = pool_elt_at_index (tables, table_index[2]);
 
-      vnet_buffer (b[0])->l2_classify.hash = hash[2];
-      vnet_buffer (b[1])->l2_classify.hash = hash[3];
+	  if (t[2]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
+	    h[2] = (void *) vlib_buffer_get_current (b[0]) + t[2]->current_data_offset;
+	  else
+	    h[2] = b[0]->data;
+
+	  /* advance the match pointer so the matching happens on IP header */
+	  if (is_output)
+	    h[2] += vnet_buffer (b[0])->l2.l2_len;
+
+	  hash[2] = vnet_classify_hash_packet_inline (t[2], (u8 *) h[2]);
+
+	  vnet_buffer (b[0])->l2_classify.hash = hash[2];
+
+	  vnet_classify_prefetch_bucket (t[2], vnet_buffer (b[0])->l2_classify.hash);
+	}
+
+      if (PREDICT_TRUE (table_index[3] != ~0))
+	{
+	  t[3] = pool_elt_at_index (tables, table_index[3]);
+
+	  if (t[3]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
+	    h[3] = (void *) vlib_buffer_get_current (b[1]) + t[3]->current_data_offset;
+	  else
+	    h[3] = b[1]->data;
+
+	  /* advance the match pointer so the matching happens on IP header */
+	  if (is_output)
+	    h[3] += vnet_buffer (b[1])->l2.l2_len;
+
+	  hash[3] = vnet_classify_hash_packet_inline (t[3], (u8 *) h[3]);
+
+	  vnet_buffer (b[1])->l2_classify.hash = hash[3];
+
+	  vnet_classify_prefetch_bucket (t[3], vnet_buffer (b[1])->l2_classify.hash);
+	}
 
       vnet_buffer (b[0])->l2_classify.table_index = table_index[2];
       vnet_buffer (b[1])->l2_classify.table_index = table_index[3];
 
       vnet_buffer (b[0])->l2_classify.opaque_index = ~0;
       vnet_buffer (b[1])->l2_classify.opaque_index = ~0;
-
-      vnet_classify_prefetch_bucket (t[2], vnet_buffer (b[0])->l2_classify.hash);
-      vnet_classify_prefetch_bucket (t[3], vnet_buffer (b[1])->l2_classify.hash);
     }
 
   while (n_left >= 2)
@@ -229,49 +252,61 @@ ip_in_out_acl_inline_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_fra
 	  sw_if_index[2] = ~0 == way ? 0 : vnet_buffer (b[2])->sw_if_index[way];
 	  sw_if_index[3] = ~0 == way ? 0 : vnet_buffer (b[3])->sw_if_index[way];
 
-	  table_index[2] = table_index_by_sw_if_index[sw_if_index[2]];
-	  table_index[3] = table_index_by_sw_if_index[sw_if_index[3]];
-
-	  t[2] = pool_elt_at_index (tables, table_index[2]);
-	  t[3] = pool_elt_at_index (tables, table_index[3]);
-
-	  if (t[2]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	    h[2] = (void *) vlib_buffer_get_current (b[2]) + t[2]->current_data_offset;
-	  else
-	    h[2] = b[2]->data;
-
-	  if (t[3]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	    h[3] = (void *) vlib_buffer_get_current (b[3]) + t[3]->current_data_offset;
-	  else
-	    h[3] = b[3]->data;
+	  table_index[2] = ip_in_out_acl_table_index (table_index_by_sw_if_index, sw_if_index[2]);
+	  table_index[3] = ip_in_out_acl_table_index (table_index_by_sw_if_index, sw_if_index[3]);
 
 	  if (is_output)
 	    {
 	      /* Save the rewrite length, since we are using the l2_classify struct */
 	      vnet_buffer (b[2])->l2.l2_len = vnet_buffer (b[2])->ip.save_rewrite_length;
-	      /* advance the match pointer so the matching happens on IP header */
-	      h[2] += vnet_buffer (b[2])->l2.l2_len;
-
-	      /* Save the rewrite length, since we are using the l2_classify struct */
 	      vnet_buffer (b[3])->l2.l2_len = vnet_buffer (b[3])->ip.save_rewrite_length;
-	      /* advance the match pointer so the matching happens on IP header */
-	      h[3] += vnet_buffer (b[3])->l2.l2_len;
 	    }
 
-	  hash[2] = vnet_classify_hash_packet_inline (t[2], (u8 *) h[2]);
-	  hash[3] = vnet_classify_hash_packet_inline (t[3], (u8 *) h[3]);
+	  if (PREDICT_TRUE (table_index[2] != ~0))
+	    {
+	      t[2] = pool_elt_at_index (tables, table_index[2]);
 
-	  vnet_buffer (b[2])->l2_classify.hash = hash[2];
-	  vnet_buffer (b[3])->l2_classify.hash = hash[3];
+	      if (t[2]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
+		h[2] = (void *) vlib_buffer_get_current (b[2]) + t[2]->current_data_offset;
+	      else
+		h[2] = b[2]->data;
+
+	      /* advance the match pointer so the matching happens on IP header */
+	      if (is_output)
+		h[2] += vnet_buffer (b[2])->l2.l2_len;
+
+	      hash[2] = vnet_classify_hash_packet_inline (t[2], (u8 *) h[2]);
+
+	      vnet_buffer (b[2])->l2_classify.hash = hash[2];
+
+	      vnet_classify_prefetch_bucket (t[2], vnet_buffer (b[2])->l2_classify.hash);
+	    }
+
+	  if (PREDICT_TRUE (table_index[3] != ~0))
+	    {
+	      t[3] = pool_elt_at_index (tables, table_index[3]);
+
+	      if (t[3]->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
+		h[3] = (void *) vlib_buffer_get_current (b[3]) + t[3]->current_data_offset;
+	      else
+		h[3] = b[3]->data;
+
+	      /* advance the match pointer so the matching happens on IP header */
+	      if (is_output)
+		h[3] += vnet_buffer (b[3])->l2.l2_len;
+
+	      hash[3] = vnet_classify_hash_packet_inline (t[3], (u8 *) h[3]);
+
+	      vnet_buffer (b[3])->l2_classify.hash = hash[3];
+
+	      vnet_classify_prefetch_bucket (t[3], vnet_buffer (b[3])->l2_classify.hash);
+	    }
 
 	  vnet_buffer (b[2])->l2_classify.table_index = table_index[2];
 	  vnet_buffer (b[3])->l2_classify.table_index = table_index[3];
 
 	  vnet_buffer (b[2])->l2_classify.opaque_index = ~0;
 	  vnet_buffer (b[3])->l2_classify.opaque_index = ~0;
-
-	  vnet_classify_prefetch_bucket (t[2], vnet_buffer (b[2])->l2_classify.hash);
-	  vnet_classify_prefetch_bucket (t[3], vnet_buffer (b[3])->l2_classify.hash);
 	}
 
       /* find entry for b[0] & b[1] */
@@ -526,24 +561,13 @@ ip_in_out_acl_inline_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_fra
       u32 hash0;
 
       sw_if_index0 = ~0 == way ? 0 : vnet_buffer (b[0])->sw_if_index[way];
-      table_index0 = table_index_by_sw_if_index[sw_if_index0];
-
-      t0 = pool_elt_at_index (tables, table_index0);
-
-      if (t0->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	h0 = (void *) vlib_buffer_get_current (b[0]) + t0->current_data_offset;
-      else
-	h0 = b[0]->data;
+      table_index0 = ip_in_out_acl_table_index (table_index_by_sw_if_index, sw_if_index0);
 
       if (is_output)
 	{
 	  /* Save the rewrite length, since we are using the l2_classify struct */
 	  vnet_buffer (b[0])->l2.l2_len = vnet_buffer (b[0])->ip.save_rewrite_length;
-	  /* advance the match pointer so the matching happens on IP header */
-	  h0 += vnet_buffer (b[0])->l2.l2_len;
 	}
-
-      vnet_buffer (b[0])->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
 
       vnet_buffer (b[0])->l2_classify.table_index = table_index0;
       vnet_buffer (b[0])->l2_classify.opaque_index = ~0;
@@ -553,7 +577,6 @@ ip_in_out_acl_inline_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_fra
 
       if (PREDICT_TRUE (table_index0 != ~0))
 	{
-	  hash0 = vnet_buffer (b[0])->l2_classify.hash;
 	  t0 = pool_elt_at_index (tables, table_index0);
 
 	  if (t0->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
@@ -564,6 +587,9 @@ ip_in_out_acl_inline_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_fra
 	  /* advance the match pointer so the matching happens on IP header */
 	  if (is_output)
 	    h0 += vnet_buffer (b[0])->l2.l2_len;
+
+	  hash0 = vnet_classify_hash_packet (t0, (u8 *) h0);
+	  vnet_buffer (b[0])->l2_classify.hash = hash0;
 
 	  e0 = vnet_classify_find_entry_inline (t0, (u8 *) h0, hash0, now);
 	  if (e0)
