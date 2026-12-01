@@ -993,15 +993,28 @@ tls_async_write_event_handler (void *async_evt, void *unused)
     return 0;
 
   wrote = openssl_async_write_from_fifo_into_ssl (app_tx_fifo, ssl, oc);
-  if (PREDICT_FALSE (!wrote))
-    {
-      if (SSL_want_async (ssl))
-	{
-	  TLS_DBG (1, "Want async write");
-	  return 0;
-	}
-    }
   err = SSL_get_error (ssl, wrote);
+  if (err == SSL_ERROR_WANT_ASYNC && event->status != SSL_ASYNC_REENTER)
+    {
+      /*
+       * The job paused again in the engine. Arm an event for it as the read
+       * and handshake handlers do, without dequeuing anything from the app tx
+       * fifo. Arming installs the new event as the SSL async callback
+       * argument, and this event is retired by handle_async_cb_events() when
+       * this call returns, so one event waits on one completion.
+       *
+       * An engine that pauses from inside SSL_write() completes that pause
+       * before this handler resumes: tls_async_openssl_callback() found this
+       * event READY and recorded SSL_ASYNC_REENTER instead of queueing, and
+       * no second completion follows. Arming there would leave an event
+       * INFLIGHT that nothing completes, which vpp_openssl_is_inflight() would
+       * hold against transport close, so that case keeps the error path below.
+       */
+      vpp_tls_async_init_event (ctx, tls_async_write_event_handler, tls_session, SSL_ASYNC_EVT_WR,
+				NULL, max_burst);
+      return 0;
+    }
+
   if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ)
     {
       /*
