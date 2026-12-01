@@ -479,6 +479,27 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  u32 cbi = vring->buffers[cslot];
 		  cb = vlib_get_buffer (vm, cbi);
 
+		  /*
+		   * The device can name a slot it already used in this frame,
+		   * which points a buffer at itself or at an earlier segment and
+		   * leaves a chain no later walk can finish. Every segment linked
+		   * so far, the head included, carries VLIB_BUFFER_NEXT_PRESENT
+		   * once it holds a successor, and a buffer handed to the device
+		   * still has the pool template's clear flag, so a set flag or a
+		   * match with the current tail names a repeat.
+		   */
+		  if (PREDICT_FALSE (cb == pb || (cb->flags & VLIB_BUFFER_NEXT_PRESENT)))
+		    {
+		      chain_bad = 1;
+		      if (!drop_packet)
+			drop_error = VIRTIO_INPUT_ERROR_DESC_CHAIN;
+		      drop_packet = 1;
+		      vring->desc_in_use--;
+		      num_buffers--;
+		      n_left--;
+		      break;
+		    }
+
 		  /* current buffer */
 		  cb->current_length = clen;
 
@@ -520,8 +541,9 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	  /*
 	   * Either the peer reported header offsets that do not fit in the
-	   * payload, or a descriptor id of the chain is outside the ring. The
-	   * chain that was linked is reachable from b0, so one free releases it.
+	   * payload, or a descriptor id of the chain is outside the ring or
+	   * already linked in this frame. The chain that was linked is
+	   * reachable from b0, so one free releases it.
 	   */
 	  if (PREDICT_FALSE (drop_packet))
 	    {
