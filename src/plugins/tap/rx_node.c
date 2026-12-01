@@ -402,6 +402,27 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
 
 		cb = vlib_get_buffer (vm, cbi);
 
+		/*
+		 * The peer can name a descriptor id it already used in this
+		 * frame, which points a buffer at itself or at an earlier
+		 * segment and leaves a chain no later walk can finish. Every
+		 * segment linked so far, the head included, carries
+		 * VLIB_BUFFER_NEXT_PRESENT once it holds a successor, and a
+		 * buffer handed to the peer still has the pool template's
+		 * clear flag, so a set flag or a match with the current tail
+		 * names a repeat. The frame is dropped and counted like an
+		 * out-of-range id.
+		 */
+		if (PREDICT_FALSE (cb == pb || (cb->flags & VLIB_BUFFER_NEXT_PRESENT)))
+		  {
+		    drop = 1;
+		    drop_error = TAP_RX_ERROR_DESC_CHAIN;
+		    chain_left--;
+		    rxq->desc_in_use--;
+		    n_left--;
+		    break;
+		  }
+
 		/* current buffer */
 		cb->current_data = -hdr_sz + off;
 		cb->current_length = clen;
@@ -440,9 +461,10 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
 
       /*
        * drop is set when the frame claimed more descriptors than the ring can
-       * supply, when a chain entry named no buffer, or when a header offset
-       * the peer chose does not fit the payload. All three mean the frame
-       * cannot be handed on, so they share the path below.
+       * supply, when a chain entry named no buffer or one already linked in
+       * this frame, or when a header offset the peer chose does not fit the
+       * payload. Each means the frame cannot be handed on, so they share the
+       * path below.
        */
       if (PREDICT_FALSE (!drop && !tap_rx_offloads (b0, hdr, parse_len, is_tun)))
 	{
