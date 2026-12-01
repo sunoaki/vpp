@@ -16,6 +16,7 @@
 
 #include <ioam/lib-trace/trace_util.h>
 #include <ioam/lib-trace/trace_config.h>
+#include <ioam/ioam_option.h>
 #include <ioam/lib-vxlan-gpe/vxlan_gpe_ioam.h>
 
 /* Timestamp precision multipliers for seconds, milliseconds, microseconds
@@ -242,9 +243,13 @@ vxlan_gpe_ioam_trace_data_list_handler (vlib_buffer_t * b,
 					vxlan_gpe_ioam_option_t * opt,
 					u8 is_ipv4, u8 use_adj)
 {
-  u8 elt_index = 0;
   vxlan_gpe_ioam_trace_option_t *trace =
     (vxlan_gpe_ioam_trace_option_t *) opt;
+  u8 trace_type = trace->ioam_trace_type;
+  u8 elts_left = trace->data_list_elts_left;
+  u8 trace_data_size = fetch_trace_data_size (trace_type);
+  u32 elt_index, elt_offset, elt_bytes;
+  u8 *buffer_end = vlib_buffer_get_current (b) + b->current_length;
   time_u64_t time_u64;
   u32 *elt;
   int rv = 0;
@@ -262,102 +267,105 @@ vxlan_gpe_ioam_trace_data_list_handler (vlib_buffer_t * b,
 
   time_u64.as_u64 = 0;
 
-  if (PREDICT_TRUE (trace->data_list_elts_left))
+  if (PREDICT_FALSE (!elts_left))
     {
-      trace->data_list_elts_left--;
-      /* fetch_trace_data_size returns in bytes. Convert it to 4-bytes
-       * to skip to this node's location.
-       */
-      elt_index =
-	trace->data_list_elts_left *
-	fetch_trace_data_size (trace->ioam_trace_type) / 4;
-      elt = &trace->elts[elt_index];
-      if (is_ipv4)
+      vxlan_gpe_ioam_trace_stats_increment_counter (VXLAN_GPE_IOAM_TRACE_FAILED, 1);
+      return (rv);
+    }
+
+  /*
+   * This node's record sits elts_left - 1 trace data units into the option,
+   * past the two bytes holding trace type and remaining element count. Both
+   * values are read from the packet, so the resulting span is checked
+   * against the length the option declares and against the buffer before
+   * anything is stored. fetch_trace_data_size returns bytes, and zero for a
+   * trace type this build does not record.
+   */
+  if (PREDICT_FALSE (!trace_data_size))
+    {
+      vxlan_gpe_ioam_trace_stats_increment_counter (VXLAN_GPE_IOAM_TRACE_FAILED, 1);
+      return (-1);
+    }
+
+  elt_index = (u32) (elts_left - 1) * trace_data_size / sizeof (u32);
+  elt_offset = 2 + elt_index * sizeof (u32);
+  elt_bytes = ioam_trace_elt_words (trace_type) * sizeof (u32);
+
+  if (PREDICT_FALSE (!ioam_option_fits (opt, trace->hdr.length, buffer_end, elt_offset, elt_bytes)))
+    {
+      vxlan_gpe_ioam_trace_stats_increment_counter (VXLAN_GPE_IOAM_TRACE_FAILED, 1);
+      return (-1);
+    }
+
+  trace->data_list_elts_left = elts_left - 1;
+  elt = &trace->elts[elt_index];
+
+  if (is_ipv4)
+    {
+      if (trace_type & BIT_TTL_NODEID)
 	{
-	  if (trace->ioam_trace_type & BIT_TTL_NODEID)
-	    {
-	      ip4_header_t *ip0 = vlib_buffer_get_current (b);
-	      /* The transit case is the only case where the TTL decrement happens
-	       * before iOAM processing. For now, use the use_adj flag as an overload.
-	       * We can probably use a separate flag instead of overloading the use_adj flag.
-	       */
-	      *elt = clib_host_to_net_u32 (((ip0->ttl - 1 + use_adj) << 24) |
-					   profile->node_id);
-	      elt++;
-	    }
-
-	  if (trace->ioam_trace_type & BIT_ING_INTERFACE)
-	    {
-	      u16 tx_if = 0;
-	      u32 adj_index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-
-	      if (use_adj)
-		{
-		  ip_adjacency_t *adj = adj_get (adj_index);
-		  tx_if = adj->rewrite_header.sw_if_index & 0xFFFF;
-		}
-
-	      *elt =
-		(vnet_buffer (b)->sw_if_index[VLIB_RX] & 0xFFFF) << 16 |
-		tx_if;
-	      *elt = clib_host_to_net_u32 (*elt);
-	      elt++;
-	    }
-	}
-      else
-	{
-	  if (trace->ioam_trace_type & BIT_TTL_NODEID)
-	    {
-	      ip6_header_t *ip0 = vlib_buffer_get_current (b);
-	      *elt = clib_host_to_net_u32 ((ip0->hop_limit << 24) |
-					   profile->node_id);
-	      elt++;
-	    }
-	  if (trace->ioam_trace_type & BIT_ING_INTERFACE)
-	    {
-	      u16 tx_if = 0;
-	      u32 adj_index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-
-	      if (use_adj)
-		{
-		  ip_adjacency_t *adj = adj_get (adj_index);
-		  tx_if = adj->rewrite_header.sw_if_index & 0xFFFF;
-		}
-
-	      *elt =
-		(vnet_buffer (b)->sw_if_index[VLIB_RX] & 0xFFFF) << 16 |
-		tx_if;
-	      *elt = clib_host_to_net_u32 (*elt);
-	      elt++;
-	    }
-	}
-
-      if (trace->ioam_trace_type & BIT_TIMESTAMP)
-	{
-	  /* Send least significant 32 bits */
-	  f64 time_f64 =
-	    (f64) (((f64) hm->unix_time_0) +
-		   (vlib_time_now (hm->vlib_main) - hm->vlib_time_0));
-
-	  time_u64.as_u64 = time_f64 * trace_tsp_mul[profile->trace_tsp];
-	  *elt = clib_host_to_net_u32 (time_u64.as_u32[0]);
+	  ip4_header_t *ip0 = vlib_buffer_get_current (b);
+	  /* The transit case is the only case where the TTL decrement happens
+	   * before iOAM processing. For now, use the use_adj flag as an overload.
+	   * We can probably use a separate flag instead of overloading the use_adj flag.
+	   */
+	  *elt = clib_host_to_net_u32 (((ip0->ttl - 1 + use_adj) << 24) | profile->node_id);
 	  elt++;
 	}
 
-      if (trace->ioam_trace_type & BIT_APPDATA)
+      if (trace_type & BIT_ING_INTERFACE)
 	{
-	  /* $$$ set elt0->app_data */
-	  *elt = clib_host_to_net_u32 (profile->app_data);
+	  u16 tx_if = 0;
+	  u32 adj_index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+
+	  if (use_adj && adj_index != ADJ_INDEX_INVALID)
+	    tx_if = adj_get (adj_index)->rewrite_header.sw_if_index & 0xFFFF;
+
+	  *elt = (vnet_buffer (b)->sw_if_index[VLIB_RX] & 0xFFFF) << 16 | tx_if;
+	  *elt = clib_host_to_net_u32 (*elt);
 	  elt++;
 	}
-      vxlan_gpe_ioam_trace_stats_increment_counter
-	(VXLAN_GPE_IOAM_TRACE_SUCCESS, 1);
     }
   else
     {
-      vxlan_gpe_ioam_trace_stats_increment_counter
-	(VXLAN_GPE_IOAM_TRACE_FAILED, 1);
+      if (trace_type & BIT_TTL_NODEID)
+	{
+	  ip6_header_t *ip0 = vlib_buffer_get_current (b);
+	  *elt = clib_host_to_net_u32 ((ip0->hop_limit << 24) | profile->node_id);
+	  elt++;
+	}
+      if (trace_type & BIT_ING_INTERFACE)
+	{
+	  u16 tx_if = 0;
+	  u32 adj_index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+
+	  if (use_adj && adj_index != ADJ_INDEX_INVALID)
+	    tx_if = adj_get (adj_index)->rewrite_header.sw_if_index & 0xFFFF;
+
+	  *elt = (vnet_buffer (b)->sw_if_index[VLIB_RX] & 0xFFFF) << 16 | tx_if;
+	  *elt = clib_host_to_net_u32 (*elt);
+	  elt++;
+	}
     }
+
+  if (trace_type & BIT_TIMESTAMP)
+    {
+      /* Send least significant 32 bits */
+      f64 time_f64 =
+	(f64) (((f64) hm->unix_time_0) + (vlib_time_now (hm->vlib_main) - hm->vlib_time_0));
+
+      time_u64.as_u64 = time_f64 * trace_tsp_mul[profile->trace_tsp];
+      *elt = clib_host_to_net_u32 (time_u64.as_u32[0]);
+      elt++;
+    }
+
+  if (trace_type & BIT_APPDATA)
+    {
+      /* $$$ set elt0->app_data */
+      *elt = clib_host_to_net_u32 (profile->app_data);
+      elt++;
+    }
+  vxlan_gpe_ioam_trace_stats_increment_counter (VXLAN_GPE_IOAM_TRACE_SUCCESS, 1);
   return (rv);
 }
 
@@ -366,6 +374,7 @@ vxlan_gpe_ioam_trace_data_list_trace_handler (u8 * s,
 					      vxlan_gpe_ioam_option_t * opt)
 {
   vxlan_gpe_ioam_trace_option_t *trace;
+  u8 trace_option_len = opt->length;
   u8 trace_data_size_in_words = 0;
   u32 *elt;
   int elt_index = 0;
@@ -374,11 +383,23 @@ vxlan_gpe_ioam_trace_data_list_trace_handler (u8 * s,
   s =
     format (s, "  Trace Type 0x%x , %d elts left\n", trace->ioam_trace_type,
 	    trace->data_list_elts_left);
+
+  /*
+   * The data area follows the two bytes holding trace type and remaining
+   * element count. An unrecognised trace type yields no element size, which
+   * would leave the loop below stepping past the option forever.
+   */
+  if (trace_option_len < 2)
+    return (s);
+
   trace_data_size_in_words =
     fetch_trace_data_size (trace->ioam_trace_type) / 4;
+  if (PREDICT_FALSE (!trace_data_size_in_words))
+    return (s);
+
   elt = &trace->elts[0];
-  while ((u8 *) elt < ((u8 *) (&trace->elts[0]) + trace->hdr.length - 2
-		       /* -2 accounts for ioam_trace_type,elts_left */ ))
+  while ((u8 *) elt + trace_data_size_in_words * sizeof (u32) <=
+	 (u8 *) (&trace->elts[0]) + trace_option_len - 2)
     {
       s = format (s, "    [%d] %U\n", elt_index,
 		  format_ioam_data_list_element,

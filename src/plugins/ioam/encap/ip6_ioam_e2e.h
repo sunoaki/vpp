@@ -14,6 +14,16 @@ typedef CLIB_PACKED(struct {
   ioam_e2e_packet_t e2e_hdr;
 }) ioam_e2e_option_t;
 
+#define foreach_ioam_e2e_stats _ (TRUNCATED, "Pkts with an E2E option shorter than the E2E header")
+
+typedef enum
+{
+#define _(sym, str) IOAM_E2E_##sym,
+  foreach_ioam_e2e_stats
+#undef _
+    IOAM_E2E_N_STATS,
+} ioam_e2e_stats_t;
+
 typedef struct ioam_e2e_data_t_ {
   u32 flow_ctx;
   u32 pad;
@@ -21,12 +31,19 @@ typedef struct ioam_e2e_data_t_ {
 } ioam_e2e_data_t;
 
 typedef struct {
+  u64 counters[IOAM_E2E_N_STATS];
   ioam_e2e_data_t *e2e_data;
   vlib_main_t *vlib_main;
   vnet_main_t *vnet_main;
 } ioam_e2e_main_t;
 
 extern ioam_e2e_main_t ioam_e2e_main;
+
+static_always_inline void
+ioam_e2e_stats_increment_counter (ioam_e2e_stats_t counter, u64 increment)
+{
+  ioam_e2e_main.counters[counter] += increment;
+}
 
 static inline ioam_seqno_data *
 ioam_e2ec_get_seqno_data_from_flow_ctx (u32 flow_ctx)

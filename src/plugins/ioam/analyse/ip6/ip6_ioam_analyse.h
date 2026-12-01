@@ -7,6 +7,7 @@
 #define PLUGINS_IOAM_PLUGIN_IOAM_ANALYSE_IP6_IOAM_ANALYSE_NODE_H_
 
 #include <ioam/analyse/ioam_analyse.h>
+#include <ioam/ioam_option.h>
 #include <vnet/ip/ip6_hop_by_hop.h>
 #include <ioam/encap/ip6_ioam_trace.h>
 
@@ -98,10 +99,10 @@ ip6_ioam_analyse_compare_path_delay (ip6_hop_by_hop_header_t * hbh0,
   if (PREDICT_FALSE (trace0 == NULL))
     return -1;
 
-  delay0 = ip6_ioam_analyse_calc_delay (&trace0->trace_hdr,
-					trace0->hdr.length - 2, oneway);
-  delay1 = ip6_ioam_analyse_calc_delay (&trace1->trace_hdr,
-					trace1->hdr.length - 2, oneway);
+  delay0 = ip6_ioam_analyse_calc_delay (
+    &trace0->trace_hdr, ioam_trace_data_len (trace0, trace0->hdr.length, NULL), oneway);
+  delay1 = ip6_ioam_analyse_calc_delay (
+    &trace1->trace_hdr, ioam_trace_data_len (trace1, trace1->hdr.length, NULL), oneway);
 
   return (delay0 - delay1);
 }

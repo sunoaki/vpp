@@ -201,12 +201,12 @@ fetch_trace_data_size (u16 trace_type)
     trace_data_size = sizeof (ioam_trace_if_ts_app_t);
   else if ((trace_type & TRACE_TYPE_IF) == TRACE_TYPE_IF)
     trace_data_size = sizeof (ioam_trace_if_t);
-  else if ((trace_type & TRACE_TYPE_TS) == TRACE_TYPE_TS)
-    trace_data_size = sizeof (ioam_trace_ts_t);
-  else if ((trace_type & TRACE_TYPE_APP) == TRACE_TYPE_APP)
-    trace_data_size = sizeof (ioam_trace_app_t);
   else if ((trace_type & TRACE_TYPE_TS_APP) == TRACE_TYPE_TS_APP)
     trace_data_size = sizeof (ioam_trace_ts_app_t);
+  else if ((trace_type & TRACE_TYPE_APP) == TRACE_TYPE_APP)
+    trace_data_size = sizeof (ioam_trace_app_t);
+  else if ((trace_type & TRACE_TYPE_TS) == TRACE_TYPE_TS)
+    trace_data_size = sizeof (ioam_trace_ts_t);
 
   return trace_data_size;
 }
