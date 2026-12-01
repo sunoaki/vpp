@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <signal.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
@@ -39,6 +40,16 @@ static char *socket_file_locations[] = {
  * short TTYPE or NAWS subnegotiation, so a longer tail is malformed */
 #define TELNET_PENDING_MAX 64
 
+/* VPP sends the IAC SB TTYPE SEND query once, in the charmode burst at
+ * session start (src/vlib/unix/cli.c:3252-3262) and never repeats it, while a
+ * peer configured with `unix cli-line-mode` skips that burst entirely
+ * (src/vlib/unix/cli.c:3246). So `sent_ttype` may never become true, and the
+ * command must not wait on it without a bound. The server's own new-session
+ * failsafe emits the prompt one second after the connection
+ * (src/vlib/unix/cli.c:1585-1611), which leaves a generous margin on either
+ * side of this deadline. */
+#define TTYPE_WAIT_SECONDS 5
+
 volatile int window_resized = 0;
 struct termios orig_tio;
 
@@ -46,6 +57,27 @@ struct termios orig_tio;
  * the data of the next recv so a split negotiation still completes */
 static unsigned char telnet_pending[TELNET_PENDING_MAX];
 static int telnet_pending_len = 0;
+
+/* milliseconds left before a deadline, 0 once it has passed. epoll_wait
+ * takes a millisecond timeout, so the value is rounded up rather than
+ * truncated to keep a live deadline from reading as already expired. */
+static int
+deadline_remaining_ms (const struct timespec *deadline)
+{
+  struct timespec now;
+  long long seconds;
+  long long nanoseconds;
+
+  if (clock_gettime (CLOCK_MONOTONIC, &now) < 0)
+    return 0;
+
+  seconds = (long long) deadline->tv_sec - (long long) now.tv_sec;
+  nanoseconds = (long long) deadline->tv_nsec - (long long) now.tv_nsec;
+  if (seconds < 0 || (seconds == 0 && nanoseconds <= 0))
+    return 0;
+
+  return (int) (seconds * 1000 + (nanoseconds + 999999) / 1000000);
+}
 
 static void
 send_ttype (int sock_fd, int is_interactive)
@@ -223,6 +255,8 @@ main (int argc, char *argv[])
   int is_interactive = 0;
   int acked = 1;		/* counts messages from VPP; starts at 1 */
   int sent_ttype = 0;
+  int ttype_expired = 0;
+  struct timespec ttype_deadline = { 0 };
   char *sock_fname = 0;
   int sock_fd = -1;
   int error = 0;
@@ -291,6 +325,16 @@ main (int argc, char *argv[])
       perror ("connect");
       exit (1);
     }
+
+  /* start the TTYPE wait from the connection, so the deadline covers the
+   * whole pre-command phase rather than only the first loop iteration */
+  if (clock_gettime (CLOCK_MONOTONIC, &ttype_deadline) < 0)
+    {
+      error = errno;
+      perror ("clock_gettime");
+      goto done;
+    }
+  ttype_deadline.tv_sec += TTYPE_WAIT_SECONDS;
 
   for (arg = 0; arg < argc; arg++)
     {
@@ -401,6 +445,7 @@ main (int argc, char *argv[])
     {
       int n;
       static int sent_cmd = 0;
+      int timeout = -1;
 
       if (window_resized)
 	{
@@ -408,7 +453,42 @@ main (int argc, char *argv[])
 	  send_naws (sock_fd);
 	}
 
-      if ((n = epoll_wait (efd, &event, 1, -1)) < 0)
+      /* Until the TTYPE query arrives, wait with a deadline instead of
+       * blocking forever. Once it expires the command is sent anyway: the
+       * server runs it either way, and an un-negotiated session only loses
+       * the prompt and echo cosmetics. */
+      if (!sent_ttype && !ttype_expired)
+	{
+	  timeout = deadline_remaining_ms (&ttype_deadline);
+	  if (timeout == 0)
+	    {
+	      ttype_expired = 1;
+	      timeout = -1;
+	      fprintf (stderr, "vppctl: no terminal-type query from the peer; "
+			       "continuing without telnet negotiation\n");
+	    }
+	}
+
+      /* The command is written here, at the top of the loop, so the gate is
+       * serviced both when a socket read completes the negotiation and when
+       * the TTYPE deadline expires without any event at all. Waiting for
+       * `sent_ttype` keeps the session line-by-line at the VPP end and avoids
+       * prompts and echoing; after the deadline the command is sent anyway,
+       * because the server runs it regardless. */
+      if (cmd && !sent_cmd && (sent_ttype || ttype_expired))
+	{
+	  int n_written = write (sock_fd, cmd, strlen (cmd) + 1);
+	  sent_cmd = 1;
+	  if (n_written < strlen (cmd))
+	    {
+	      error = errno;
+	      perror ("write command");
+	      goto done;
+	    }
+	  do_quit = acked; /* quit after the next response */
+	}
+
+      if ((n = epoll_wait (efd, &event, 1, timeout)) < 0)
 	{
 	  /* maybe we received signal */
 	  if (errno == EINTR)
@@ -427,7 +507,10 @@ main (int argc, char *argv[])
 	  int n;
 	  char c[100];
 
-	  if (!sent_ttype)
+	  /* stdin is ignored until the session is ready for it: either the
+	   * TTYPE exchange completed the negotiation, or the deadline passed
+	   * and the peer will never negotiate */
+	  if (!sent_ttype && !ttype_expired)
 	    continue;		/* not ready for this yet */
 
 	  n = read (STDIN_FILENO, c, sizeof (c));
@@ -516,24 +599,6 @@ main (int argc, char *argv[])
 		  len -= q - p;
 		  p = q;
 		}
-	    }
-
-	  if (cmd && sent_ttype && !sent_cmd)
-	    {
-	      /* We wait until after the TELNET TTYPE option has been sent.
-	       * That is to make sure the session at the VPP end has switched
-	       * to line-by-line mode, and thus avoid prompts and echoing.
-	       * Note that it does also disable further TELNET option processing.
-	       */
-	      int n_written = write (sock_fd, cmd, strlen (cmd) + 1);
-	      sent_cmd = 1;
-	      if (n_written < strlen (cmd))
-		{
-		  error = errno;
-		  perror ("write command");
-		  goto done;
-		}
-	      do_quit = acked;	/* quit after the next response */
 	    }
 
 	  if (do_quit && do_quit < acked)
