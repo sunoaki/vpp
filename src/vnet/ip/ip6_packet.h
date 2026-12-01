@@ -528,11 +528,17 @@ vlib_object_within_buffer_data (vlib_main_t * vm, vlib_buffer_t * b,
   return 1;
 }
 
-/* Returns the number of bytes left in buffer from p. */
+/* Returns the number of bytes left in buffer from p, or 0 when p lies before
+ * the current data pointer. Without that bound the subtraction returns a
+ * large positive number for such a pointer, which reads as a full allowance. */
 static inline u32
 vlib_bytes_left_in_buffer (vlib_buffer_t *b, void *obj)
 {
-  return b->current_length - (((u8 *) obj - b->data) - b->current_data);
+  u8 *o = obj;
+  u8 *current = vlib_buffer_get_current (b);
+  if (o < current)
+    return 0;
+  return b->current_length - (o - current);
 }
 
 always_inline void *
