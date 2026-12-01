@@ -87,10 +87,6 @@ typedef struct vlib_main_t
   /* Incremented once for each main loop. */
   volatile u32 main_loop_count;
 
-  /* Count of vectors processed this main loop. */
-  u32 main_loop_vectors_processed;
-  u32 main_loop_nodes_processed;
-
   /* Internal node vectors, calls */
   u64 internal_node_vectors;
   u64 internal_node_calls;
