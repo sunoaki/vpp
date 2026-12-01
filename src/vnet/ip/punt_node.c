@@ -13,7 +13,6 @@
  */
 
 #include <vnet/ip/ip.h>
-#include <vnet/ethernet/ethernet.h>
 #include <vlib/vlib.h>
 #include <vnet/ip/punt.h>
 #include <vlib/unix/unix.h>
@@ -335,8 +334,23 @@ punt_socket_inline2 (vlib_main_t *vm, vlib_node_runtime_t *node,
       iov->iov_base = &packetdesc;
       iov->iov_len = sizeof (packetdesc);
 
+      /*
+       * Rewind onto the start of the L2 header so that it is handed to the
+       * socket with the packet. When no L2 header is recorded the buffer is
+       * rewound to its start instead, so that neither a packet decapped from a
+       * tunnel nor one received on an interface in IP mode is rewound by an
+       * Ethernet header that is not in front of it. An IP-mode interface may
+       * report no L2 header at all; where it does record one, the recorded
+       * offset equals current_data and the guard rewinds by zero.
+       */
       /** VLIB buffer chain -> Unix iovec(s). */
-      vlib_buffer_advance (b, -ethernet_buffer_header_size (b));
+      if (b->flags & VNET_BUFFER_F_L2_HDR_OFFSET_VALID)
+	{
+	  if (b->current_data > vnet_buffer (b)->l2_hdr_offset)
+	    vlib_buffer_advance (b, vnet_buffer (b)->l2_hdr_offset - b->current_data);
+	}
+      else if (b->current_data > 0)
+	vlib_buffer_advance (b, (word) -b->current_data);
       vec_add2 (ptd->iovecs, iov, 1);
       iov->iov_base = b->data + b->current_data;
       iov->iov_len = l = b->current_length;
