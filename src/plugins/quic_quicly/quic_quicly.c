@@ -56,6 +56,39 @@ quic_quicly_get_quicly_ctx_from_udp (u64 udp_session_handle)
   return quic_quicly_get_quicly_ctx_from_ctx (ctx);
 }
 
+static_always_inline quic_ctx_t *
+quic_quicly_get_quic_ctx_if_valid (u32 ctx_index, clib_thread_index_t thread_index)
+{
+  quic_worker_ctx_t *wrk_ctx = quic_wrk_ctx_get (quic_quicly_main.qm, thread_index);
+
+  if (pool_is_free_index (wrk_ctx->ctx_pool, ctx_index))
+    return 0;
+  return pool_elt_at_index (wrk_ctx->ctx_pool, ctx_index);
+}
+
+/* Resolve the listener ctx of an accepted connection. The listener ctx lives
+ * on thread 0 and quic_stop_listen () frees it before the accept finishes, so
+ * the slot may be free or already reused. The listener ctx records the listen
+ * session handle it was created for, which is also what the accepted UDP
+ * session stores in listener_handle; comparing them rejects a ctx that belongs
+ * to a different listener instance. */
+static_always_inline quic_ctx_t *
+quic_quicly_get_listener_ctx (quic_ctx_t *ctx)
+{
+  quic_ctx_t *lctx;
+  session_t *udp_session;
+
+  lctx = quic_quicly_get_quic_ctx_if_valid (ctx->listener_ctx_id, 0);
+  if (!lctx || !quic_ctx_is_listener (lctx))
+    return 0;
+
+  udp_session = session_get_from_handle (ctx->udp_session_handle);
+  if (lctx->udp_session_handle != udp_session->listener_handle)
+    return 0;
+
+  return lctx;
+}
+
 static_always_inline int
 quic_quicly_sendable_packet_count (session_t *udp_session)
 {
@@ -740,6 +773,23 @@ quic_quicly_on_quic_session_accepted (quic_ctx_t *ctx)
   quic_ctx_t *lctx;
   int rv;
 
+  /* The listener may have been stopped while this handshake was completing:
+   * quic_stop_listen () frees the listener ctx before the worker finishes the
+   * accept. Refuse the connection without touching the freed slot. */
+  lctx = quic_quicly_get_listener_ctx (ctx);
+  if (PREDICT_FALSE (!lctx))
+    {
+      QUIC_DBG (2, "Refusing accept, listener %u ctx is gone", ctx->listener_ctx_id);
+      /* quic_quicly_try_establish () sets READY before resuming the accept, and
+       * with no app session to confirm the close the READY arm of
+       * quic_quicly_connection_closed () would park the ctx for good. Restore
+       * the state the initial accept path has, so the close reaches
+       * quic_quicly_connection_delete () and releases the connection. */
+      ctx->conn_state = QUIC_CONN_STATE_OPENED;
+      quic_quicly_conn_app_init_failed (ctx, "listener closed");
+      return;
+    }
+
   quic_session = session_alloc (ctx->c_thread_index);
   QUIC_DBG (2,
 	    "Accept connection (new quic_session): session 0x%lx, "
@@ -747,8 +797,6 @@ quic_quicly_on_quic_session_accepted (quic_ctx_t *ctx)
 	    session_handle (quic_session), quic_session->session_index, ctx->c_c_index,
 	    ctx->c_thread_index);
   ctx->c_s_index = quic_session->session_index;
-
-  lctx = quic_quicly_get_quic_ctx (ctx->listener_ctx_id, 0);
 
   quic_session->connection_index = ctx->c_c_index;
   quic_session->session_type =
@@ -1022,7 +1070,12 @@ quic_quicly_crypto_context_acquire_accept (quic_ctx_t *ctx)
   quic_quicly_crypto_ctx_t *crctx;
 
   /* listener already created data */
-  lctx = quic_quicly_get_quic_ctx (ctx->listener_ctx_id, 0);
+  lctx = quic_quicly_get_listener_ctx (ctx);
+  if (!lctx)
+    {
+      QUIC_ERR ("listener %u ctx is not allocated", ctx->listener_ctx_id);
+      return -1;
+    }
   ctx->crypto_context_index = lctx->crypto_context_index;
   crctx = quic_quicly_crypto_context_get_if_valid (ctx->crypto_context_index);
   if (!crctx)
@@ -1126,18 +1179,6 @@ quic_quicly_stateless_reset (session_handle_t udp_session_handle, quic_quicly_rx
   svm_fifo_enqueue_segments (udp_session->tx_fifo, segs, 2, 0 /* allow partial */);
   quic_quicly_set_udp_tx_evt (udp_session);
   return;
-}
-
-static_always_inline quic_ctx_t *
-quic_quicly_get_quic_ctx_if_valid (u32 ctx_index,
-				   clib_thread_index_t thread_index)
-{
-  quic_worker_ctx_t *wrk_ctx =
-    quic_wrk_ctx_get (quic_quicly_main.qm, thread_index);
-
-  if (pool_is_free_index (wrk_ctx->ctx_pool, ctx_index))
-    return 0;
-  return pool_elt_at_index (wrk_ctx->ctx_pool, ctx_index);
 }
 
 static void
