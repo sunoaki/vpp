@@ -4755,10 +4755,25 @@ send_map_resolver_service (vlib_main_t * vm,
       if (vec_len (expired) > 0)
 	{
 	  u32 *mi = 0;
+
+	  /*
+	   * Expiring a mapping can tear down a forwarding entry, and the last
+	   * lock on an adjacency then releases its sub-interface's table
+	   * through fib_table_bind: that takes and releases FIB table locks
+	   * and runs the table bind callbacks, which walk FIB entries and
+	   * neighbours and resize cnat's per-VRF vectors the dataplane reads.
+	   * This process is dispatched from the main loop without a barrier,
+	   * so the loop that reaches that code holds one, as
+	   * adj_glean_db_insert does for the same kind of write. The wait
+	   * above stays outside: a process cannot be suspended holding a
+	   * barrier.
+	   */
+	  vlib_worker_thread_barrier_sync (vm);
 	  vec_foreach (mi, expired)
 	  {
 	    process_expired_mapping (lcm, mi[0]);
 	  }
+	  vlib_worker_thread_barrier_release (vm);
 	  vec_set_len (expired, 0);
 	}
     }
