@@ -1409,7 +1409,7 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
     }
 
   /* Check if we're tx constrained by the node */
-  ctx->n_segs_per_evt = ceil ((f64) ctx->max_len_to_snd / ctx->sp.snd_mss);
+  ctx->n_segs_per_evt = (ctx->max_len_to_snd + ctx->sp.snd_mss - 1) / ctx->sp.snd_mss;
   if (ctx->n_segs_per_evt > max_segs)
     {
       ctx->n_segs_per_evt = max_segs;
@@ -1423,15 +1423,15 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
       n_bytes_per_seg = TRANSPORT_MAX_HDRS_LEN + ctx->sp.snd_mss;
       n_bytes_last_seg = TRANSPORT_MAX_HDRS_LEN + ctx->max_len_to_snd
 	- ((ctx->n_segs_per_evt - 1) * ctx->sp.snd_mss);
-      ctx->n_bufs_per_seg = ceil ((f64) n_bytes_per_seg / n_bytes_per_buf);
-      n_bufs_last_seg = ceil ((f64) n_bytes_last_seg / n_bytes_per_buf);
+      ctx->n_bufs_per_seg = (n_bytes_per_seg + n_bytes_per_buf - 1) / n_bytes_per_buf;
+      n_bufs_last_seg = (n_bytes_last_seg + n_bytes_per_buf - 1) / n_bytes_per_buf;
       ctx->n_bufs_needed = ((ctx->n_segs_per_evt - 1) * ctx->n_bufs_per_seg)
 	+ n_bufs_last_seg;
     }
   else
     {
       n_bytes_per_seg = TRANSPORT_MAX_HDRS_LEN + ctx->max_len_to_snd;
-      ctx->n_bufs_per_seg = ceil ((f64) n_bytes_per_seg / n_bytes_per_buf);
+      ctx->n_bufs_per_seg = (n_bytes_per_seg + n_bytes_per_buf - 1) / n_bytes_per_buf;
       ctx->n_bufs_needed = ctx->n_bufs_per_seg;
     }
 
