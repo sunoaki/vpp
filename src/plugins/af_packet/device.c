@@ -26,11 +26,12 @@
 #include <vnet/devices/virtio/virtio_std.h>
 #include <vnet/devices/netlink.h>
 
-#define foreach_af_packet_tx_func_error               \
-_(FRAME_NOT_READY, "tx frame not ready")              \
-_(TXRING_EAGAIN,   "tx sendto temporary failure")     \
-_(TXRING_FATAL,    "tx sendto fatal failure")         \
-_(TXRING_OVERRUN,  "tx ring overrun")
+#define foreach_af_packet_tx_func_error                                                            \
+  _ (FRAME_NOT_READY, "tx frame not ready")                                                        \
+  _ (TXRING_EAGAIN, "tx sendto temporary failure")                                                 \
+  _ (TXRING_FATAL, "tx sendto fatal failure")                                                      \
+  _ (TXRING_OVERRUN, "tx ring overrun")                                                            \
+  _ (FRAME_TOO_LARGE, "tx frame exceeds the ring frame size -- packet drop")
 
 typedef enum
 {
@@ -410,6 +411,40 @@ fill_cksum_offload (vlib_buffer_t *b0, vnet_virtio_net_hdr_t *vnet_hdr)
     }
 }
 
+/*
+ * A frame slot is frame_size bytes long, counted from the tpacket header at
+ * block_start + tx_frame * frame_size. Its payload starts tpacket_align bytes
+ * after that header, and the caller may already have reserved offset bytes for
+ * the virtio-net header. The chain has to end inside the slot, so the walk sums
+ * it against the space left, and a chain that does not fit is rejected before
+ * any byte of it reaches the ring. Comparing by subtraction after the bytes
+ * already used are shown to fit keeps the sum from wrapping, and a frame that
+ * ends exactly at frame_size is accepted.
+ */
+static_always_inline u8
+af_packet_tx_frame_fits (vlib_main_t *vm, vlib_buffer_t *b0, u32 frame_size, u32 tpacket_align,
+			 u32 offset)
+{
+  u32 used = tpacket_align + offset;
+
+  if (used > frame_size)
+    return 0;
+
+  while (1)
+    {
+      u32 len = b0->current_length;
+
+      if (len > frame_size - used)
+	return 0;
+      used += len;
+
+      if (!(b0->flags & VLIB_BUFFER_NEXT_PRESENT))
+	return 1;
+
+      b0 = vlib_get_buffer (vm, b0->next_buffer);
+    }
+}
+
 VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
 						  vlib_node_runtime_t * node,
 						  vlib_frame_t * frame)
@@ -429,6 +464,7 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
   tpacket3_hdr_t *tph3 = 0;
   tpacket2_hdr_t *tph2 = 0;
   u32 frame_not_ready = 0;
+  u32 frame_too_large = 0;
   u8 is_cksum_gso_enabled = (apif->is_cksum_gso_enabled == 1) ? 1 : 0;
   u32 tpacket_align = 0;
   u8 is_v2 = (apif->version == TPACKET_V2) ? 1 : 0;
@@ -466,12 +502,22 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
 	  b0_first = b0 = vlib_get_buffer (vm, bi);
 
 	  if (PREDICT_TRUE (is_cksum_gso_enabled))
+	    offset = sizeof (vnet_virtio_net_hdr_t);
+
+	  /* Reject the whole chain before the first byte of it is written, so
+	   * an oversized frame leaves nothing behind in the slot. */
+	  if (PREDICT_FALSE (!af_packet_tx_frame_fits (vm, b0, frame_size, tpacket_align, offset)))
+	    {
+	      frame_too_large++;
+	      goto nextv2;
+	    }
+
+	  if (PREDICT_TRUE (is_cksum_gso_enabled))
 	    {
 	      vnet_hdr =
 		(vnet_virtio_net_hdr_t *) ((u8 *) tph2 + tpacket_align);
 
 	      clib_memset_u8 (vnet_hdr, 0, sizeof (vnet_virtio_net_hdr_t));
-	      offset = sizeof (vnet_virtio_net_hdr_t);
 
 	      if (b0->flags & VNET_BUFFER_F_GSO)
 		fill_gso_offload (b0, vnet_hdr);
@@ -545,12 +591,22 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
 	  b0_first = b0 = vlib_get_buffer (vm, bi);
 
 	  if (PREDICT_TRUE (is_cksum_gso_enabled))
+	    offset = sizeof (vnet_virtio_net_hdr_t);
+
+	  /* Reject the whole chain before the first byte of it is written, so
+	   * an oversized frame leaves nothing behind in the slot. */
+	  if (PREDICT_FALSE (!af_packet_tx_frame_fits (vm, b0, frame_size, tpacket_align, offset)))
+	    {
+	      frame_too_large++;
+	      goto nextv3;
+	    }
+
+	  if (PREDICT_TRUE (is_cksum_gso_enabled))
 	    {
 	      vnet_hdr =
 		(vnet_virtio_net_hdr_t *) ((u8 *) tph3 + tpacket_align);
 
 	      clib_memset_u8 (vnet_hdr, 0, sizeof (vnet_virtio_net_hdr_t));
-	      offset = sizeof (vnet_virtio_net_hdr_t);
 
 	      if (b0->flags & VNET_BUFFER_F_GSO)
 		fill_gso_offload (b0, vnet_hdr);
@@ -640,6 +696,9 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
 
   if (tf->shared_queue)
     clib_spinlock_unlock (&tx_queue->lockp);
+
+  if (PREDICT_FALSE (frame_too_large))
+    vlib_error_count (vm, node->node_index, AF_PACKET_TX_ERROR_FRAME_TOO_LARGE, frame_too_large);
 
   if (PREDICT_FALSE (frame_not_ready))
     vlib_error_count (vm, node->node_index,
