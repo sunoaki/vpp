@@ -5,7 +5,7 @@
 if [ -z "${VPP_INSTALL_SKIP_SYSCTL}" ]
 then
 	# A failed sysctl must not abort the script, otherwise the commands that
-	# #DEBHELPER# adds below would never enable and start the unit.
+	# debhelper adds below would never enable and start the unit.
 	sysctl --system || true
 fi
 
