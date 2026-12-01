@@ -1698,6 +1698,24 @@ lcp_router_table_lock_held (const fib_table_t *table, fib_source_t source)
 }
 
 /*
+ * The FIB table the record's index names, when that table is the one the
+ * record took its lock on. The id decides it: a pool index reused by another
+ * table names a different table, while a table the API deleted is still the
+ * record's own and the plugin's lock keeps it alive, so its lock is still the
+ * record's to give back.
+ */
+static const fib_table_t *
+lcp_router_table_fib_at (const lcp_router_table_t *nlt)
+{
+  const fib_table_t *table = fib_table_get_or_null (nlt->nlt_fib_index, nlt->nlt_proto);
+
+  if (NULL == table || table->ft_table_id != nlt->nlt_id)
+    return NULL;
+
+  return table;
+}
+
+/*
  * Whether the FIB index a record names still holds the table the record
  * locked, for a record the record itself keeps. The record holds a lock on
  * its own table, so that table is freed only after the record is gone; this
@@ -1722,9 +1740,9 @@ lcp_router_table_lock_held (const fib_table_t *table, fib_source_t source)
 static bool
 lcp_router_table_fib_owned (const lcp_router_table_t *nlt)
 {
-  const fib_table_t *table = fib_table_get_or_null (nlt->nlt_fib_index, nlt->nlt_proto);
+  const fib_table_t *table = lcp_router_table_fib_at (nlt);
 
-  if (NULL == table || table->ft_table_id != nlt->nlt_id)
+  if (NULL == table)
     return false;
 
   if (!nlt->nlt_api_owned)
@@ -1894,18 +1912,18 @@ lcp_router_table_special_mfibs_add_del (lcp_router_table_t *nlt, u8 is_add)
  * created and still holds.
  */
 static void
-lcp_router_table_add_del_special_routes (lcp_router_table_t *nlt, u8 is_add)
+lcp_router_table_special_routes_add (lcp_router_table_t *nlt)
 {
-  lcp_router_table_special_punt_add_del (nlt, is_add);
-  lcp_router_table_special_mfibs_add_del (nlt, is_add);
+  lcp_router_table_special_punt_add_del (nlt, 1);
+  lcp_router_table_special_mfibs_add_del (nlt, 1);
 }
 
 /*
- * Give up the special routes of a record whose table the API deleted. The
- * delete clears only its own lock, so the plugin's lock keeps the table and
- * the entries under the plugin's sources are still there; taking them back is
- * what a table the plugin gives up has to do, or the table it still holds
- * would keep the routes every new table gets.
+ * Give up the special routes of a table the record is giving up. A table the
+ * API deleted is still the record's: the delete clears only its own lock, so
+ * the plugin's lock keeps the table and the entries under the plugin's sources
+ * are still there. Taking them back is what a table the plugin gives up has to
+ * do, or the table it still holds would keep the routes every new table gets.
  */
 static void
 lcp_router_table_special_routes_del (lcp_router_table_t *nlt)
@@ -1984,7 +2002,7 @@ lcp_router_table_add_or_lock (uint32_t id, fib_protocol_t fproto)
       hash_set (lcp_router_table_db[fproto], nlt->nlt_id,
 		nlt - lcp_router_table_pool);
 
-      lcp_router_table_add_del_special_routes (nlt, 1);
+      lcp_router_table_special_routes_add (nlt);
     }
 
   nlt->nlt_refs++;
@@ -2028,6 +2046,16 @@ lcp_router_table_owned_mroutes (const lcp_router_table_t *nlt)
  * only after the FIB has lost the route. The two are asked separately, so a
  * deleted route that was never ours cannot take the table down under the
  * routes that are.
+ *
+ * The record takes its FIB lock when it is made and gives it back when it
+ * goes, here or in lcp_router_table_forget(). A table the API or CLI later
+ * deleted is still the record's, since that delete clears only its own lock
+ * and lcp_router_table_find() is what notices the table is gone. While the
+ * record holds its lock the index still names the record's table, because a
+ * table is destroyed only once every lock on it is gone. The ask below
+ * repeats that, so a record whose index names another table gives no lock of
+ * that table back; the FIB unlock is the one that would assert on it, since
+ * mfib_table_unlock() treats a release of nothing as a no-op.
  */
 static void
 lcp_router_table_free_if_unused (lcp_router_table_t *nlt)
@@ -2040,9 +2068,16 @@ lcp_router_table_free_if_unused (lcp_router_table_t *nlt)
 
   LCP_ROUTER_DBG ("table %u removed", nlt->nlt_id);
 
-  lcp_router_table_add_del_special_routes (nlt, 0);
+  if (NULL != lcp_router_table_fib_at (nlt))
+    {
+      lcp_router_table_special_routes_del (nlt);
 
-  fib_table_unlock (nlt->nlt_fib_index, nlt->nlt_proto, lcp_rt_fib_src);
+      fib_table_unlock (nlt->nlt_fib_index, nlt->nlt_proto, lcp_rt_fib_src);
+    }
+  else
+    LCP_ROUTER_INFO ("drop the record of %U table %u, whose fib index %u no longer holds it",
+		     format_fib_protocol, nlt->nlt_proto, nlt->nlt_id, nlt->nlt_fib_index);
+
   if (nlt->nlt_mfib_index != ~0)
     mfib_table_unlock (nlt->nlt_mfib_index, nlt->nlt_proto, MFIB_SOURCE_PLUGIN_LOW);
 
@@ -3548,6 +3583,14 @@ lcp_router_interface_add_cb (lcp_itf_pair_t *lip)
   }
 }
 
+/*
+ * Give back the reference the pair took with its bindings. The pair takes one
+ * per protocol in lcp_router_interface_add_cb, and a rebind moves that
+ * reference from the old table's record to the new one's; the delete is what
+ * stays behind, so a record the find returns here is still the pair's, absent
+ * only when a table the API deleted took it first, and the release then has
+ * nothing to give.
+ */
 static void
 lcp_router_interface_del_cb (lcp_itf_pair_t *lip)
 {
