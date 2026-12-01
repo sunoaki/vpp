@@ -698,30 +698,42 @@ tcp_init_rcv_mss (tcp_connection_t * tc)
   tc->mss = tcp_cfg.default_mtu - sizeof (tcp_header_t) - ip_hdr_len;
 }
 
+/**
+ * Initialize max segment size we're able to send.
+ *
+ * snd_mss is the data we can push in a segment, so the options added to it are
+ * accounted for here. It is recomputed from mss and rcv_opts.mss for every
+ * burst, see tcp_update_burst_snd_vars(), so rcv_opts.mss is floored here as
+ * well for the floor to hold past connection initialization.
+ */
 static void
 tcp_init_mss (tcp_connection_t * tc)
 {
   u16 default_min_mss = 536;
+  /* Lower bound on the data we push in a segment */
+  u16 min_snd_mss = 45;
+  u16 opts_len = 0;
+  u16 mss;
 
   tcp_init_rcv_mss (tc);
-
-  /* TODO consider PMTU discovery */
-  tc->snd_mss = clib_min (tc->rcv_opts.mss, tc->mss);
-
-  if (tc->snd_mss < 45)
-    {
-      /* Assume that at least the min default mss works */
-      tc->snd_mss = default_min_mss;
-      tc->rcv_opts.mss = default_min_mss;
-    }
-
-  /* We should have enough space for 40 bytes of options */
-  ASSERT (tc->snd_mss > 45);
 
   /* If we use timestamp option, account for it and make sure
    * the options are 4-byte aligned */
   if (tcp_opts_tstamp (&tc->rcv_opts))
-    tc->snd_mss -= TCP_OPTION_LEN_TIMESTAMP + 2 /* alignment */;
+    opts_len = TCP_OPTION_LEN_TIMESTAMP + 2 /* alignment */;
+
+  /* TODO consider PMTU discovery */
+  mss = clib_min (tc->rcv_opts.mss, tc->mss);
+
+  if (mss < min_snd_mss + opts_len)
+    {
+      /* Assume that at least the min default mss works */
+      tc->rcv_opts.mss = default_min_mss;
+      mss = default_min_mss;
+    }
+
+  tc->snd_mss = mss - opts_len;
+  ASSERT (tc->snd_mss >= min_snd_mss);
 }
 
 /**
