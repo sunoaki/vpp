@@ -582,6 +582,13 @@ map_add_domain_command_fn (vlib_main_t * vm,
       goto done;
     }
 
+  /* Bound the u32 lengths before they narrow to u8 parameters */
+  if (ip4_prefix_len > 32 || ip6_prefix_len > 128 || ip6_src_len > 128)
+    {
+      error = clib_error_return (0, "prefix length out of range");
+      goto done;
+    }
+
   map_create_domain (&ip4_prefix, ip4_prefix_len,
 		     &ip6_prefix, ip6_prefix_len, &ip6_src, ip6_src_len,
 		     ea_bits_len, psid_offset, psid_length, &map_domain_index,
