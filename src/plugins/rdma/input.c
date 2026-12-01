@@ -11,8 +11,9 @@
 
 #include <rdma/rdma.h>
 
-#define foreach_rdma_input_error \
-  _(BUFFER_ALLOC, "buffer alloc error")
+#define foreach_rdma_input_error                                                                   \
+  _ (BUFFER_ALLOC, "buffer alloc error")                                                           \
+  _ (COMPLETION_TOO_LONG, "completion longer than buffer")
 
 typedef enum
 {
@@ -453,14 +454,21 @@ static_always_inline void rdma_device_legacy_rq_fix_chain_one (vlib_main_t *vm, 
 							       vlib_buffer_t *b, u32 slot);
 
 static_always_inline u32
-rdma_device_input_bufs (vlib_main_t * vm, const rdma_device_t * rd,
-			vlib_buffer_t ** b, struct ibv_wc *wc,
-			u32 n_left_from, vlib_buffer_t * bt)
+rdma_device_input_bufs (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t **b,
+			struct ibv_wc *wc, u32 *to_next, u32 n_left_from, vlib_buffer_t *bt,
+			u32 buf_sz, u32 *n_dropped)
 {
   u32 n_rx_bytes = 0;
+  u32 n_drop = 0;
+  u32 *bi = to_next;
+  u32 *bi_next = to_next;
 
   while (n_left_from >= 4)
     {
+      if (PREDICT_FALSE (wc[0].byte_len > buf_sz || wc[1].byte_len > buf_sz ||
+			 wc[2].byte_len > buf_sz || wc[3].byte_len > buf_sz))
+	break;
+
       if (PREDICT_TRUE (n_left_from >= 8))
 	{
 	  clib_prefetch_load (&wc[4 + 0]);
@@ -484,6 +492,8 @@ rdma_device_input_bufs (vlib_main_t * vm, const rdma_device_t * rd,
       n_rx_bytes += b[3]->current_length = wc[3].byte_len;
 
       b += 4;
+      bi += 4;
+      bi_next += 4;
       wc += 4;
       n_left_from -= 4;
     }
@@ -491,13 +501,32 @@ rdma_device_input_bufs (vlib_main_t * vm, const rdma_device_t * rd,
   while (n_left_from >= 1)
     {
       vlib_buffer_copy_template (b[0], &bt->template);
-      n_rx_bytes += b[0]->current_length = wc[0].byte_len;
+
+      if (PREDICT_FALSE (wc[0].byte_len > buf_sz))
+	{
+	  /* A single buffer is posted per WQE on this path, so a completion
+	   * longer than that data segment cannot be represented. Drop it and
+	   * return the buffer to the pool instead of publishing it. */
+	  vlib_error_count (vm, node->node_index, RDMA_INPUT_ERROR_COMPLETION_TOO_LONG, 1);
+	  vlib_buffer_free_no_next (vm, bi, 1);
+	  n_drop++;
+	}
+      else
+	{
+	  n_rx_bytes += b[0]->current_length = wc[0].byte_len;
+	  /* Slide accepted indices down over any dropped slot. */
+	  if (n_drop)
+	    bi_next[0] = bi[0];
+	  bi_next++;
+	}
 
       b += 1;
+      bi += 1;
       wc += 1;
       n_left_from -= 1;
     }
 
+  *n_dropped = n_drop;
   return n_rx_bytes;
 }
 
@@ -1248,7 +1277,14 @@ rdma_device_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
       if (PREDICT_FALSE (rxq->n_ds_per_wqe > 1))
 	n_rx_bytes = rdma_device_input_bufs_legacy_multiseg (vm, rxq, bufs, wc, n_rx_packets, &bt);
       else
-	n_rx_bytes = rdma_device_input_bufs (vm, rd, bufs, wc, n_rx_packets, &bt);
+	{
+	  u32 n_dropped;
+
+	  n_rx_bytes = rdma_device_input_bufs (vm, node, bufs, wc, to_next, n_rx_packets, &bt,
+					       rxq->buf_sz, &n_dropped);
+	  /* Dropped completions are compacted out of the frame. */
+	  n_rx_packets -= n_dropped;
+	}
     }
 
   rdma_device_input_ethernet (vm, node, rd, next_index, skip_ip4_cksum);
