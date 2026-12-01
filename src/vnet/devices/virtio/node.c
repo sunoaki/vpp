@@ -369,12 +369,14 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	   * The slot is read from the used ring, so it is under the device's
 	   * control. Only ids below the ring size were ever handed out, and
 	   * vring->buffers holds queue_size + 1 entries, so an id at or above
-	   * the ring size names no slot this driver owns. The entry is consumed
-	   * so the walk stays aligned with the used ring, and the frame is
-	   * counted as dropped: the buffer it named is unknown, so none can be
-	   * freed for it.
+	   * the ring size names no slot this driver owns. A slot the chain
+	   * drain below cleared named a buffer that was already freed for this
+	   * ring, so it names no buffer either. The entry is consumed so the
+	   * walk stays aligned with the used ring, and the frame is counted as
+	   * dropped: the buffer it named is unknown, so none can be freed for
+	   * it.
 	   */
-	  if (PREDICT_FALSE (slot >= vring->queue_size))
+	  if (PREDICT_FALSE (slot >= vring->queue_size || vring->buffers[slot] == ~0))
 	    {
 	      vlib_error_count (vm, node->node_index, VIRTIO_INPUT_ERROR_USED_RING_ENTRY, 1);
 	      vlib_increment_simple_counter (vnm->interface_main.sw_if_counters +
@@ -451,7 +453,8 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  /*
 		   * The chain entry id carries the same bound as the head
 		   * slot: the device can only name slots this driver handed
-		   * out, so an id outside the ring is not a slot to link.
+		   * out, so an id outside the ring, or one whose slot a drain
+		   * cleared after freeing its buffer, is not a slot to link.
 		   * The entries linked so far hang off b0 and the drop path
 		   * below frees them from there.
 		   *
@@ -462,7 +465,7 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		   * for the drain below. The first error recorded wins, so a
 		   * checksum drop keeps its own counter.
 		   */
-		  if (PREDICT_FALSE (cslot >= vring->queue_size))
+		  if (PREDICT_FALSE (cslot >= vring->queue_size || vring->buffers[cslot] == ~0))
 		    {
 		      chain_bad = 1;
 		      if (!drop_packet)
@@ -523,12 +526,38 @@ virtio_device_input_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	       * entries too, so the next frame starts right after the reported
 	       * chain and the walk covers exactly num_buffers entries. The
 	       * shared drop path below walks once more for the head.
+	       *
+	       * Each entry names a slot this driver handed out and the walk
+	       * never linked it, so the next refill overwrites the slot and
+	       * leaks the buffer. Free the buffer here instead. increment_last
+	       * has already moved last onto the entry, so last addresses the
+	       * slot whose id is read. An id at or above the ring size names
+	       * no slot. The segments the walk did link hang off b0 and are
+	       * freed by the drop path, so the tail pb and every linked
+	       * segment, which carries VLIB_BUFFER_NEXT_PRESENT, are left
+	       * alone. A slot is cleared once its buffer is freed, so an id the
+	       * device repeats in this tail, or publishes again before the
+	       * refill returns the slot, frees nothing the next time it is
+	       * read.
 	       */
 	      if (chain_bad)
 		{
 		  while (num_buffers > 1 && n_left && vring->desc_in_use)
 		    {
+		      u32 dslot, dbi;
+
 		      increment_last (last, packed, vring);
+		      dslot = virtio_get_slot_id (vring, packed, last, mask);
+		      if (dslot < vring->queue_size && vring->buffers[dslot] != ~0)
+			{
+			  dbi = vring->buffers[dslot];
+			  cb = vlib_get_buffer (vm, dbi);
+			  if (cb != pb && !(cb->flags & VLIB_BUFFER_NEXT_PRESENT))
+			    {
+			      vlib_buffer_free_one (vm, dbi);
+			      vring->buffers[dslot] = ~0;
+			    }
+			}
 		      vring->desc_in_use--;
 		      num_buffers--;
 		      n_left--;
