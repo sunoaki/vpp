@@ -1301,6 +1301,15 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
   n_bytes_per_buf = vlib_buffer_get_default_data_size (vm);
   ctx->max_dequeue = svm_fifo_max_dequeue_cons (ctx->s->tx_fifo);
 
+  /* Buffers must leave room for the transport header budget on top of
+   * their data. Below it, the subtractions used to size the chain wrap
+   * to a huge value, so refuse to send rather than compute with it. */
+  if (PREDICT_FALSE (n_bytes_per_buf <= TRANSPORT_MAX_HDRS_LEN))
+    {
+      ctx->max_len_to_snd = 0;
+      return;
+    }
+
   if (peek_data)
     {
       /* Offset in rx fifo from where to peek data */
@@ -1407,7 +1416,6 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
       ctx->max_len_to_snd = max_segs * ctx->sp.snd_mss;
     }
 
-  ASSERT (n_bytes_per_buf > TRANSPORT_MAX_HDRS_LEN);
   if (ctx->n_segs_per_evt > 1)
     {
       u32 n_bytes_last_seg, n_bufs_last_seg;
