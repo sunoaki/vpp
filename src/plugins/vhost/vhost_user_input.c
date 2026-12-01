@@ -60,14 +60,16 @@
 
 extern vlib_node_registration_t vhost_user_input_node;
 
-#define foreach_vhost_user_input_func_error      \
-  _(NO_ERROR, "no error")  \
-  _(NO_BUFFER, "no available buffer")  \
-  _(MMAP_FAIL, "mmap failure")  \
-  _(INDIRECT_OVERFLOW, "indirect descriptor overflows table")  \
-  _(UNDERSIZED_FRAME, "undersized ethernet frame received (< 14 bytes)") \
-  _(NOT_READY, "vhost interface not ready or down") \
-  _(FULL_RX_QUEUE, "full rx queue (possible driver tx drop)")
+#define foreach_vhost_user_input_func_error                                                        \
+  _ (NO_ERROR, "no error")                                                                         \
+  _ (NO_BUFFER, "no available buffer")                                                             \
+  _ (MMAP_FAIL, "mmap failure")                                                                    \
+  _ (INDIRECT_OVERFLOW, "indirect descriptor overflows table")                                     \
+  _ (UNDERSIZED_FRAME, "undersized ethernet frame received (< 14 bytes)")                          \
+  _ (NOT_READY, "vhost interface not ready or down")                                               \
+  _ (FULL_RX_QUEUE, "full rx queue (possible driver tx drop)")                                     \
+  _ (CSUM_OFFSET, "guest csum_start outside the rx frame")                                         \
+  _ (GSO_SIZE, "guest gso_size unusable for the reported gso type")
 
 typedef enum
 {
@@ -237,85 +239,237 @@ vhost_user_input_rewind_buffers (vlib_main_t * vm,
   cpu->rx_buffers_len++;
 }
 
-static_always_inline void
-vhost_user_handle_rx_offload (vlib_buffer_t *b0, u8 *b0_data,
-			      vnet_virtio_net_hdr_t *hdr)
+/*
+ * Every field of the virtio-net header below is written by the guest, and the
+ * frame length that comes with it is written by the guest too. Nothing may be
+ * read or dereferenced past the frame, and no offset taken from the header may
+ * be trusted to describe the frame it arrives with.
+ *
+ * frame_len is the number of payload bytes the descriptor chain carries and
+ * data_area is the data size of the head buffer. The copy loop writes the frame
+ * contiguously from the start of that data area, so the offsets the header
+ * carries, which index the frame, have to fit in the smaller of the two.
+ *
+ * Returns 0 when the header does not describe a frame that can be handled, in
+ * which case the caller drops the frame. A return of 1 means the offsets were
+ * applied to the buffer metadata unchanged.
+ */
+static_always_inline u8
+vhost_user_handle_rx_offload (vlib_buffer_t *b0, u8 *b0_data, u32 frame_len, u32 data_area,
+			      vnet_virtio_net_hdr_t *hdr, u32 *error)
 {
   u8 l4_hdr_sz = 0;
   u8 l4_proto = 0;
-  ethernet_header_t *eh = (ethernet_header_t *) b0_data;
-  u16 ethertype = clib_net_to_host_u16 (eh->type);
   u16 l2hdr_sz = sizeof (ethernet_header_t);
+  u16 l4_hdr_offset = 0;
+  u32 bound = clib_min (frame_len, data_area);
+  u32 bflags = 0;
+  ethernet_header_t *eh;
+  u16 ethertype;
   vnet_buffer_oflags_t oflags = 0;
+
+  /*
+   * csum_start is the position the guest wants checksumming to start from,
+   * which is the L4 header for a frame that needs a checksum. It is used as
+   * l4_hdr_offset below and dereferenced as a TCP header, so it has to point
+   * inside the frame and leave room for at least the L4 header it claims. It
+   * must also fit the signed offset field it is stored in.
+   */
+  if (PREDICT_FALSE (hdr->csum_start >= bound || hdr->csum_start > CLIB_I16_MAX))
+    {
+      *error = VHOST_USER_INPUT_FUNC_ERROR_CSUM_OFFSET;
+      return 0;
+    }
+
+  if (PREDICT_FALSE (bound < sizeof (ethernet_header_t)))
+    {
+      *error = VHOST_USER_INPUT_FUNC_ERROR_UNDERSIZED_FRAME;
+      return 0;
+    }
+
+  eh = (ethernet_header_t *) b0_data;
+  ethertype = clib_net_to_host_u16 (eh->type);
 
   if (ethernet_frame_is_tagged (ethertype))
     {
       ethernet_vlan_header_t *vlan = (ethernet_vlan_header_t *) (eh + 1);
 
+      /* The VLAN tag is read before the ethertype behind it is known. */
+      if (PREDICT_FALSE (bound < l2hdr_sz + sizeof (*vlan)))
+	{
+	  *error = VHOST_USER_INPUT_FUNC_ERROR_UNDERSIZED_FRAME;
+	  return 0;
+	}
       ethertype = clib_net_to_host_u16 (vlan->type);
       l2hdr_sz += sizeof (*vlan);
       if (ethertype == ETHERNET_TYPE_VLAN)
 	{
 	  vlan++;
+	  if (PREDICT_FALSE (bound < l2hdr_sz + sizeof (*vlan)))
+	    {
+	      *error = VHOST_USER_INPUT_FUNC_ERROR_UNDERSIZED_FRAME;
+	      return 0;
+	    }
 	  ethertype = clib_net_to_host_u16 (vlan->type);
 	  l2hdr_sz += sizeof (*vlan);
 	}
     }
-  vnet_buffer (b0)->l2_hdr_offset = 0;
-  vnet_buffer (b0)->l3_hdr_offset = l2hdr_sz;
-  vnet_buffer (b0)->l4_hdr_offset = hdr->csum_start;
-  b0->flags |= (VNET_BUFFER_F_L2_HDR_OFFSET_VALID |
-		VNET_BUFFER_F_L3_HDR_OFFSET_VALID |
-		VNET_BUFFER_F_L4_HDR_OFFSET_VALID);
+
+  /*
+   * The guest names the L4 header itself in csum_start. It cannot sit inside
+   * the L2 header, which would point it at the wrong header.
+   */
+  if (PREDICT_FALSE (hdr->csum_start < l2hdr_sz))
+    {
+      *error = VHOST_USER_INPUT_FUNC_ERROR_CSUM_OFFSET;
+      return 0;
+    }
+  l4_hdr_offset = hdr->csum_start;
 
   if (PREDICT_TRUE (ethertype == ETHERNET_TYPE_IP4))
     {
-      ip4_header_t *ip4 = (ip4_header_t *) (b0_data + l2hdr_sz);
+      ip4_header_t *ip4;
+
+      if (PREDICT_FALSE (bound < l2hdr_sz + sizeof (ip4_header_t)))
+	{
+	  *error = VHOST_USER_INPUT_FUNC_ERROR_UNDERSIZED_FRAME;
+	  return 0;
+	}
+      ip4 = (ip4_header_t *) (b0_data + l2hdr_sz);
       l4_proto = ip4->protocol;
-      b0->flags |= VNET_BUFFER_F_IS_IP4;
+      bflags = VNET_BUFFER_F_IS_IP4;
       oflags |= VNET_BUFFER_OFFLOAD_F_IP_CKSUM;
     }
   else if (PREDICT_TRUE (ethertype == ETHERNET_TYPE_IP6))
     {
-      ip6_header_t *ip6 = (ip6_header_t *) (b0_data + l2hdr_sz);
+      ip6_header_t *ip6;
+
+      if (PREDICT_FALSE (bound < l2hdr_sz + sizeof (ip6_header_t)))
+	{
+	  *error = VHOST_USER_INPUT_FUNC_ERROR_UNDERSIZED_FRAME;
+	  return 0;
+	}
+      ip6 = (ip6_header_t *) (b0_data + l2hdr_sz);
       l4_proto = ip6->protocol;
-      b0->flags |= VNET_BUFFER_F_IS_IP6;
+      bflags = VNET_BUFFER_F_IS_IP6;
     }
 
   if (l4_proto == IP_PROTOCOL_TCP)
     {
-      tcp_header_t *tcp = (tcp_header_t *)
-	(b0_data + vnet_buffer (b0)->l4_hdr_offset);
-      l4_hdr_sz = tcp_header_bytes (tcp);
+      tcp_header_t *tcp;
+      int tcp_hdr_sz;
+
+      /* l4_hdr_offset is below bound, so the difference cannot wrap. */
+      if (PREDICT_FALSE (bound - l4_hdr_offset < sizeof (tcp_header_t)))
+	{
+	  *error = VHOST_USER_INPUT_FUNC_ERROR_CSUM_OFFSET;
+	  return 0;
+	}
+      tcp = (tcp_header_t *) (b0_data + l4_hdr_offset);
+      tcp_hdr_sz = tcp_header_bytes (tcp);
+      if (PREDICT_FALSE (tcp_hdr_sz < (int) sizeof (tcp_header_t) ||
+			 (u32) tcp_hdr_sz > bound - l4_hdr_offset))
+	{
+	  *error = VHOST_USER_INPUT_FUNC_ERROR_CSUM_OFFSET;
+	  return 0;
+	}
+      l4_hdr_sz = tcp_hdr_sz;
       oflags |= VNET_BUFFER_OFFLOAD_F_TCP_CKSUM;
     }
   else if (l4_proto == IP_PROTOCOL_UDP)
     {
+      if (PREDICT_FALSE (bound - l4_hdr_offset < sizeof (udp_header_t)))
+	{
+	  *error = VHOST_USER_INPUT_FUNC_ERROR_CSUM_OFFSET;
+	  return 0;
+	}
       l4_hdr_sz = sizeof (udp_header_t);
       oflags |= VNET_BUFFER_OFFLOAD_F_UDP_CKSUM;
     }
 
+  /*
+   * A GSO frame names the segment payload size in gso_size and the GSO node
+   * divides by it. gso_segment_validate rejects a zero gso_size downstream, so
+   * that half is repeated here, at the trust boundary, rather than relied on.
+   * A GSO frame also has to describe a real L4 header: a gso_type that disagrees
+   * with the L4 protocol would otherwise leave the per-segment header size at
+   * zero, which gso_segment_validate does not catch by itself.
+   */
+  if (hdr->gso_type != VIRTIO_NET_HDR_GSO_NONE)
+    {
+      if (PREDICT_FALSE (hdr->gso_size == 0 || l4_hdr_sz == 0))
+	{
+	  *error = VHOST_USER_INPUT_FUNC_ERROR_GSO_SIZE;
+	  return 0;
+	}
+    }
+
   if (hdr->gso_type == VIRTIO_NET_HDR_GSO_UDP)
-    {
-      vnet_buffer2 (b0)->gso_size = hdr->gso_size;
-      vnet_buffer2 (b0)->gso_l4_hdr_sz = l4_hdr_sz;
-      b0->flags |= VNET_BUFFER_F_GSO;
-    }
+    bflags |= VNET_BUFFER_F_GSO;
   else if (hdr->gso_type == VIRTIO_NET_HDR_GSO_TCPV4)
-    {
-      vnet_buffer2 (b0)->gso_size = hdr->gso_size;
-      vnet_buffer2 (b0)->gso_l4_hdr_sz = l4_hdr_sz;
-      b0->flags |= (VNET_BUFFER_F_GSO | VNET_BUFFER_F_IS_IP4);
-    }
+    bflags |= VNET_BUFFER_F_GSO | VNET_BUFFER_F_IS_IP4;
   else if (hdr->gso_type == VIRTIO_NET_HDR_GSO_TCPV6)
+    bflags |= VNET_BUFFER_F_GSO | VNET_BUFFER_F_IS_IP6;
+
+  /*
+   * Everything below this point succeeds, so this is where the buffer is
+   * written. A buffer the caller recycles after a rejection is left exactly
+   * as it arrived: the virtio rx path returns a rejected frame's buffer to
+   * the rx pool without a free, so a write before a failure would leak into
+   * the next frame at the same index.
+   */
+  vnet_buffer (b0)->l2_hdr_offset = 0;
+  vnet_buffer (b0)->l3_hdr_offset = l2hdr_sz;
+  vnet_buffer (b0)->l4_hdr_offset = l4_hdr_offset;
+  b0->flags |= bflags | VNET_BUFFER_F_L2_HDR_OFFSET_VALID | VNET_BUFFER_F_L3_HDR_OFFSET_VALID |
+	       VNET_BUFFER_F_L4_HDR_OFFSET_VALID;
+
+  if (hdr->gso_type != VIRTIO_NET_HDR_GSO_NONE)
     {
       vnet_buffer2 (b0)->gso_size = hdr->gso_size;
       vnet_buffer2 (b0)->gso_l4_hdr_sz = l4_hdr_sz;
-      b0->flags |= (VNET_BUFFER_F_GSO | VNET_BUFFER_F_IS_IP6);
     }
 
   if (oflags)
     vnet_buffer_offload_flags_set (b0, oflags);
+
+  return 1;
+}
+
+/*
+ * Returns the number of payload bytes the descriptors from desc_current to the
+ * end of the chain describe, excluding the virtio-net header. The guest writes
+ * both the chain and the length of every descriptor in it, so this number is
+ * the only frame length available before the copy loop and the one the header
+ * offsets have to be bounded by.
+ *
+ * The walk stops at VRING_DESC_F_NEXT, exactly like the copy loop, so it counts
+ * the same bytes. A chain longer than the ring cannot be walked, so the
+ * descriptor count is capped at the ring size to keep a guest-supplied cycle
+ * from spinning here.
+ */
+static_always_inline u32
+vhost_user_split_frame_len (vnet_virtio_vring_desc_t *desc_table, u16 desc_current, u16 qsz_mask,
+			    u32 hdr_sz)
+{
+  u32 len = 0;
+  u16 n_descs = 0;
+
+  while (1)
+    {
+      len += desc_table[desc_current].len;
+      if (!(desc_table[desc_current].flags & VRING_DESC_F_NEXT))
+	break;
+      desc_current = desc_table[desc_current].next;
+      if (PREDICT_FALSE (++n_descs >= qsz_mask + 1))
+	break;
+    }
+
+  /*
+   * The chain length includes the virtio-net header in its first descriptor.
+   * Report only what will be copied into the buffer.
+   */
+  return len > hdr_sz ? len - hdr_sz : 0;
 }
 
 static_always_inline void
@@ -618,6 +772,7 @@ vhost_user_if_input (vlib_main_t *vm, vhost_user_main_t *vum,
 	  vnet_virtio_net_hdr_mrg_rxbuf_t *hdr;
 	  u8 *b_data;
 	  u16 current;
+	  u32 error = VHOST_USER_INPUT_FUNC_ERROR_NO_ERROR;
 
 	  hdr = map_guest_mem (vui, desc_table[desc_current].addr, &map_hint);
 	  if (PREDICT_FALSE (hdr == 0))
@@ -645,7 +800,41 @@ vhost_user_if_input (vlib_main_t *vm, vhost_user_main_t *vum,
 	      else
 		b_data = (u8 *) hdr + desc_data_offset;
 
-	      vhost_user_handle_rx_offload (b_head, b_data, &hdr->hdr);
+	      u32 frame_len;
+
+	      /*
+	       * The header offsets describe the frame, and the frame is what
+	       * the copy loop below copies into the buffer: the whole chain
+	       * minus the virtio-net header. Whether the frame starts inside
+	       * the first descriptor or in the next one, that is the same
+	       * number.
+	       */
+	      frame_len =
+		vhost_user_split_frame_len (desc_table, desc_current, mask, desc_data_offset);
+
+	      if (PREDICT_FALSE (!vhost_user_handle_rx_offload (
+		    b_head, b_data, frame_len, buffer_data_size, &hdr->hdr, &error)))
+		{
+		  vlib_error_count (vm, node->node_index, error, 1);
+		  vlib_increment_simple_counter (vnet_main.interface_main.sw_if_counters +
+						   VNET_INTERFACE_COUNTER_DROP,
+						 vm->thread_index, vui->sw_if_index, 1);
+
+		  /* Cancel speculation and give the buffer back */
+		  to_next--;
+		  n_left_to_next++;
+		  cpu->rx_buffers[cpu->rx_buffers_len++] = bi_current;
+
+		  /* consume the descriptor and return it as used */
+		  last_avail_idx++;
+		  last_used_idx++;
+		  n_left--;
+
+		  if (PREDICT_FALSE (n_trace != 0))
+		    break;
+
+		  continue;
+		}
 	    }
 	}
 
@@ -963,11 +1152,55 @@ one_by_one:
   return rc;
 }
 
+/*
+ * Returns the number of payload bytes the descriptors from desc_current to the
+ * end of the chain describe, excluding the virtio-net header.
+ *
+ * n_descs is non-zero for an indirect descriptor table, which holds a flat
+ * array of that many descriptors: that is how vhost_user_assemble_packet walks
+ * it, and vhost_user_compute_indirect_desc_len sizes it. Otherwise the
+ * descriptors form a VRING_DESC_F_NEXT chain inside the ring and the walk is
+ * capped at the ring size, so a guest-supplied cycle cannot spin here.
+ */
 static_always_inline u32
-vhost_user_do_offload (vhost_user_intf_t *vui,
-		       vnet_virtio_vring_packed_desc_t *desc_table,
-		       u16 desc_current, u16 mask, vlib_buffer_t *b_head,
-		       u32 *map_hint)
+vhost_user_packed_frame_len (vnet_virtio_vring_packed_desc_t *desc_table, u16 desc_current,
+			     u16 mask, u32 hdr_sz, u32 n_descs)
+{
+  u32 len = 0;
+
+  if (n_descs)
+    {
+      u32 i;
+
+      for (i = 0; i < n_descs; i++)
+	len += desc_table[(desc_current + i) & mask].len;
+    }
+  else
+    {
+      u32 walked = 0;
+
+      while (1)
+	{
+	  len += desc_table[desc_current].len;
+	  if (!(desc_table[desc_current].flags & VRING_DESC_F_NEXT))
+	    break;
+	  desc_current = (desc_current + 1) & mask;
+	  if (PREDICT_FALSE (++walked >= mask + 1))
+	    break;
+	}
+    }
+
+  /*
+   * The chain length includes the virtio-net header in its first descriptor.
+   * Report only what will be copied into the buffer.
+   */
+  return len > hdr_sz ? len - hdr_sz : 0;
+}
+
+static_always_inline u32
+vhost_user_do_offload (vhost_user_intf_t *vui, vnet_virtio_vring_packed_desc_t *desc_table,
+		       u16 desc_current, u16 mask, vlib_buffer_t *b_head, u32 buffer_data_size,
+		       u32 n_descs, u32 *map_hint)
 {
   u32 rc = VHOST_USER_INPUT_FUNC_ERROR_NO_ERROR;
   vnet_virtio_net_hdr_mrg_rxbuf_t *hdr;
@@ -979,21 +1212,28 @@ vhost_user_do_offload (vhost_user_intf_t *vui,
     rc = VHOST_USER_INPUT_FUNC_ERROR_MMAP_FAIL;
   else if (hdr->hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)
     {
+      u32 frame_len, error = VHOST_USER_INPUT_FUNC_ERROR_NO_ERROR;
+
       if (desc_data_offset == desc_table[desc_current].len)
 	{
-	  desc_current = (desc_current + 1) & mask;
-	  b_data =
-	    map_guest_mem (vui, desc_table[desc_current].addr, map_hint);
+	  b_data = map_guest_mem (vui, desc_table[(desc_current + 1) & mask].addr, map_hint);
 	  if (PREDICT_FALSE (b_data == 0))
-	    rc = VHOST_USER_INPUT_FUNC_ERROR_MMAP_FAIL;
-	  else
-	    vhost_user_handle_rx_offload (b_head, b_data, &hdr->hdr);
+	    return VHOST_USER_INPUT_FUNC_ERROR_MMAP_FAIL;
 	}
       else
-	{
-	  b_data = (u8 *) hdr + desc_data_offset;
-	  vhost_user_handle_rx_offload (b_head, b_data, &hdr->hdr);
-	}
+	b_data = (u8 *) hdr + desc_data_offset;
+
+      /*
+       * The header offsets describe the frame, and the frame is the whole
+       * chain minus the virtio-net header, which is what gets copied into
+       * the buffer.
+       */
+      frame_len = vhost_user_packed_frame_len (desc_table, desc_current, mask,
+					       vui->virtio_net_hdr_sz, n_descs);
+
+      if (!vhost_user_handle_rx_offload (b_head, b_data, frame_len, buffer_data_size, &hdr->hdr,
+					 &error))
+	rc = error;
     }
 
   return rc;
@@ -1289,15 +1529,20 @@ vhost_user_if_input_packed (vlib_main_t *vm, vhost_user_main_t *vum,
 	  desc_table = map_guest_mem (vui, desc_table[desc_idx].addr,
 				      &map_hint);
 	  desc_idx = 0;
-	  if (PREDICT_FALSE (desc_table == 0) ||
-	      (enable_csum &&
-	       (PREDICT_FALSE
-		(vhost_user_do_offload
-		 (vui, desc_table, desc_idx, mask, b_head,
-		  &map_hint) != VHOST_USER_INPUT_FUNC_ERROR_NO_ERROR))))
+
+	  rv = VHOST_USER_INPUT_FUNC_ERROR_NO_ERROR;
+	  if (PREDICT_FALSE (desc_table == 0))
+	    rv = VHOST_USER_INPUT_FUNC_ERROR_MMAP_FAIL;
+	  else if (enable_csum)
+	    rv = vhost_user_do_offload (vui, desc_table, desc_idx, mask, b_head, buffer_data_size,
+					n_descs, &map_hint);
+
+	  if (PREDICT_FALSE (rv != VHOST_USER_INPUT_FUNC_ERROR_NO_ERROR))
 	    {
-	      vlib_error_count (vm, node->node_index,
-				VHOST_USER_INPUT_FUNC_ERROR_MMAP_FAIL, 1);
+	      vlib_error_count (vm, node->node_index, rv, 1);
+	      vlib_increment_simple_counter (vnet_main.interface_main.sw_if_counters +
+					       VNET_INTERFACE_COUNTER_DROP,
+					     vm->thread_index, vui->sw_if_index, 1);
 	      to_next--;
 	      next--;
 	      n_left_to_next++;
@@ -1319,11 +1564,14 @@ vhost_user_if_input_packed (vlib_main_t *vm, vhost_user_main_t *vum,
 	{
 	  if (enable_csum)
 	    {
-	      rv = vhost_user_do_offload (vui, desc_table, desc_idx, mask,
-					  b_head, &map_hint);
+	      rv = vhost_user_do_offload (vui, desc_table, desc_idx, mask, b_head, buffer_data_size,
+					  0, &map_hint);
 	      if (PREDICT_FALSE (rv != VHOST_USER_INPUT_FUNC_ERROR_NO_ERROR))
 		{
 		  vlib_error_count (vm, node->node_index, rv, 1);
+		  vlib_increment_simple_counter (vnet_main.interface_main.sw_if_counters +
+						   VNET_INTERFACE_COUNTER_DROP,
+						 vm->thread_index, vui->sw_if_index, 1);
 		  to_next--;
 		  next--;
 		  n_left_to_next++;
