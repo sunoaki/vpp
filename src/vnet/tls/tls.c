@@ -678,11 +678,11 @@ static void
 dtls_migrate_ctx (void *arg)
 {
   tls_ctx_t *ctx = (tls_ctx_t *) arg;
-  session_handle_t tls_session_handle = ctx->tls_session_handle;
+  session_handle_t sh = ctx->tls_session_handle;
   u32 ctx_handle, thread_index;
   session_t *us;
 
-  thread_index = session_thread_from_handle (tls_session_handle);
+  thread_index = session_thread_from_handle (sh);
   ASSERT (thread_index == vlib_get_thread_index ());
 
   ctx_handle = tls_ctx_attach (ctx->tls_ctx_engine, thread_index, ctx);
@@ -698,9 +698,9 @@ dtls_migrate_ctx (void *arg)
        * half-open alive would let a later cleanup free a recycled one. */
       clib_warning ("dtls session 0x%lx engine %U cannot attach the migrated "
 		    "context, dropping the migration",
-		    tls_session_handle, format_crypto_engine, (u32) ctx->tls_ctx_engine);
+		    sh, format_crypto_engine, (u32) ctx->tls_ctx_engine);
       dtls_migrate_fail_on_cl_thread (ctx);
-      dtls_migrate_abort_rpc (uword_to_pointer (tls_session_handle, void *));
+      dtls_migrate_abort_rpc (uword_to_pointer (sh, void *));
       return;
     }
   ctx = tls_ctx_get_w_thread (ctx_handle, thread_index);
