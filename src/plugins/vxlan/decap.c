@@ -49,6 +49,21 @@ static const vxlan_decap_info_t decap_bad_flags = {
   .error = VXLAN_ERROR_BAD_FLAGS
 };
 
+static const vxlan_decap_info_t decap_bad_length = { .sw_if_index = ~0,
+						     .next_index = VXLAN_INPUT_NEXT_DROP,
+						     .error = VXLAN_ERROR_BAD_LENGTH };
+
+/* udp-local hands over current_data at the vxlan header after proving room
+   for its own header only, so as little as zero bytes can be left. Returns 1
+   when this buffer carries the whole fixed header, which is what both the
+   field reads below and the advance by its size require. */
+static_always_inline u8
+vxlan_input_header_valid (vlib_main_t *vm, vlib_buffer_t *b)
+{
+  return b->current_length >= sizeof (vxlan_header_t) &&
+	 vlib_buffer_length_in_chain (vm, b) >= sizeof (vxlan_header_t);
+}
+
 always_inline vxlan_decap_info_t
 vxlan4_find_tunnel (vxlan_main_t * vxm, last_tunnel_cache4 * cache,
 		    u32 fib_index, ip4_header_t * ip4_0,
@@ -212,6 +227,7 @@ vxlan_input (vlib_main_t * vm,
 
       ip4_header_t *ip4_0, *ip4_1;
       ip6_header_t *ip6_0, *ip6_1;
+      u8 vxlan_valid0, vxlan_valid1;
       if (is_ip4)
 	{
 	  ip4_0 = cur0 - sizeof (udp_header_t) - sizeof (ip4_header_t);
@@ -223,19 +239,29 @@ vxlan_input (vlib_main_t * vm,
 	  ip6_1 = cur1 - sizeof (udp_header_t) - sizeof (ip6_header_t);
 	}
 
-      /* pop vxlan */
-      vlib_buffer_advance (b[0], sizeof *vxlan0);
-      vlib_buffer_advance (b[1], sizeof *vxlan1);
+      /* pop vxlan, after proving the buffer carries the header */
+      vxlan_valid0 = vxlan_input_header_valid (vm, b[0]);
+      vxlan_valid1 = vxlan_input_header_valid (vm, b[1]);
+
+      if (PREDICT_TRUE (vxlan_valid0))
+	vlib_buffer_advance (b[0], sizeof *vxlan0);
+      if (PREDICT_TRUE (vxlan_valid1))
+	vlib_buffer_advance (b[1], sizeof *vxlan1);
 
       u32 fi0 = vlib_buffer_get_ip_fib_index (b[0], is_ip4);
       u32 fi1 = vlib_buffer_get_ip_fib_index (b[1], is_ip4);
 
-      vxlan_decap_info_t di0 = is_ip4 ?
-	vxlan4_find_tunnel (vxm, &last4, fi0, ip4_0, vxlan0, &stats_if0) :
-	vxlan6_find_tunnel (vxm, &last6, fi0, ip6_0, vxlan0, &stats_if0);
-      vxlan_decap_info_t di1 = is_ip4 ?
-	vxlan4_find_tunnel (vxm, &last4, fi1, ip4_1, vxlan1, &stats_if1) :
-	vxlan6_find_tunnel (vxm, &last6, fi1, ip6_1, vxlan1, &stats_if1);
+      vxlan_decap_info_t di0, di1;
+      if (PREDICT_FALSE (!vxlan_valid0))
+	di0 = decap_bad_length;
+      else
+	di0 = is_ip4 ? vxlan4_find_tunnel (vxm, &last4, fi0, ip4_0, vxlan0, &stats_if0) :
+		       vxlan6_find_tunnel (vxm, &last6, fi0, ip6_0, vxlan0, &stats_if0);
+      if (PREDICT_FALSE (!vxlan_valid1))
+	di1 = decap_bad_length;
+      else
+	di1 = is_ip4 ? vxlan4_find_tunnel (vxm, &last4, fi1, ip4_1, vxlan1, &stats_if1) :
+		       vxlan6_find_tunnel (vxm, &last6, fi1, ip6_1, vxlan1, &stats_if1);
 
       /* Prefetch next iteration. */
       clib_prefetch_load (b[2]->data);
@@ -298,7 +324,7 @@ vxlan_input (vlib_main_t * vm,
 	  tr->error = di0.error;
 	  tr->tunnel_index = di0.sw_if_index == ~0 ?
 	    ~0 : vxm->tunnel_index_by_sw_if_index[di0.sw_if_index];
-	  tr->vni = vnet_get_vni (vxlan0);
+	  tr->vni = vxlan_valid0 ? vnet_get_vni (vxlan0) : 0;
 	}
       if (PREDICT_FALSE (b[1]->flags & VLIB_BUFFER_IS_TRACED))
 	{
@@ -308,7 +334,7 @@ vxlan_input (vlib_main_t * vm,
 	  tr->error = di1.error;
 	  tr->tunnel_index = di1.sw_if_index == ~0 ?
 	    ~0 : vxm->tunnel_index_by_sw_if_index[di1.sw_if_index];
-	  tr->vni = vnet_get_vni (vxlan1);
+	  tr->vni = vxlan_valid1 ? vnet_get_vni (vxlan1) : 0;
 	}
       b += 2;
       next += 2;
@@ -322,19 +348,26 @@ vxlan_input (vlib_main_t * vm,
       vxlan_header_t *vxlan0 = cur0;
       ip4_header_t *ip4_0;
       ip6_header_t *ip6_0;
+      u8 vxlan_valid0;
       if (is_ip4)
 	ip4_0 = cur0 - sizeof (udp_header_t) - sizeof (ip4_header_t);
       else
 	ip6_0 = cur0 - sizeof (udp_header_t) - sizeof (ip6_header_t);
 
-      /* pop (ip, udp, vxlan) */
-      vlib_buffer_advance (b[0], sizeof (*vxlan0));
+      /* pop (ip, udp, vxlan), after proving the buffer carries the vxlan
+	 header */
+      vxlan_valid0 = vxlan_input_header_valid (vm, b[0]);
+      if (PREDICT_TRUE (vxlan_valid0))
+	vlib_buffer_advance (b[0], sizeof (*vxlan0));
 
       u32 fi0 = vlib_buffer_get_ip_fib_index (b[0], is_ip4);
 
-      vxlan_decap_info_t di0 = is_ip4 ?
-	vxlan4_find_tunnel (vxm, &last4, fi0, ip4_0, vxlan0, &stats_if0) :
-	vxlan6_find_tunnel (vxm, &last6, fi0, ip6_0, vxlan0, &stats_if0);
+      vxlan_decap_info_t di0;
+      if (PREDICT_FALSE (!vxlan_valid0))
+	di0 = decap_bad_length;
+      else
+	di0 = is_ip4 ? vxlan4_find_tunnel (vxm, &last4, fi0, ip4_0, vxlan0, &stats_if0) :
+		       vxlan6_find_tunnel (vxm, &last6, fi0, ip6_0, vxlan0, &stats_if0);
 
       uword len0 = vlib_buffer_length_in_chain (vm, b[0]);
 
@@ -366,7 +399,7 @@ vxlan_input (vlib_main_t * vm,
 	  tr->error = di0.error;
 	  tr->tunnel_index = di0.sw_if_index == ~0 ?
 	    ~0 : vxm->tunnel_index_by_sw_if_index[di0.sw_if_index];
-	  tr->vni = vnet_get_vni (vxlan0);
+	  tr->vni = vxlan_valid0 ? vnet_get_vni (vxlan0) : 0;
 	}
       b += 1;
       next += 1;
