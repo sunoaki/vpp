@@ -1289,28 +1289,6 @@ vlib_node_runtime_update_main_loop_vector_stats (vlib_main_t * vm,
   return node->main_loop_vector_stats[i1];
 }
 
-always_inline f64
-vlib_node_vectors_per_main_loop_as_float (vlib_main_t * vm, u32 node_index)
-{
-  vlib_node_runtime_t *rt = vlib_node_get_runtime (vm, node_index);
-  u32 v;
-
-  v = vlib_node_runtime_update_main_loop_vector_stats (vm, rt,	/* n_vectors */
-						       0);
-  return (f64) v / (1 << VLIB_LOG2_MAIN_LOOPS_PER_STATS_UPDATE);
-}
-
-always_inline u32
-vlib_node_vectors_per_main_loop_as_integer (vlib_main_t * vm, u32 node_index)
-{
-  vlib_node_runtime_t *rt = vlib_node_get_runtime (vm, node_index);
-  u32 v;
-
-  v = vlib_node_runtime_update_main_loop_vector_stats (vm, rt,	/* n_vectors */
-						       0);
-  return v >> VLIB_LOG2_MAIN_LOOPS_PER_STATS_UPDATE;
-}
-
 void vlib_frame_free (vlib_main_t *vm, vlib_frame_t *f);
 
 /* Return the edge index if present, ~0 otherwise */
