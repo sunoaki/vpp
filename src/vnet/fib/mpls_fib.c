@@ -81,9 +81,25 @@ mpls_fib_create_with_table_id (u32 table_id,
     mpls_eos_bit_t eos;
     mpls_fib_t *mf;
     int i;
+    u8 need_barrier_sync = pool_get_will_expand (mpls_main.fibs);
+    vlib_main_t *vm = vlib_get_main ();
+
+    ASSERT (vm->thread_index == 0);
+
+    /*
+     * The data plane dereferences the mpls_fibs pool base per packet via
+     * mpls_fib_get(), so stop the workers while either pool grows.
+     */
+    need_barrier_sync += pool_get_will_expand (mpls_main.mpls_fibs);
+
+    if (need_barrier_sync)
+        vlib_worker_thread_barrier_sync (vm);
 
     pool_get(mpls_main.fibs, fib_table);
     pool_get_aligned(mpls_main.mpls_fibs, mf, CLIB_CACHE_LINE_BYTES);
+
+    if (need_barrier_sync)
+        vlib_worker_thread_barrier_release (vm);
 
     ASSERT((fib_table - mpls_main.fibs) ==
            (mf - mpls_main.mpls_fibs));
