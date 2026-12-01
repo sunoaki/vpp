@@ -885,6 +885,9 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
    * initiated stream */
   if (quicly_stream_is_self_initiated (stream))
     {
+      /* Only quicly_open_stream () reports a locally initiated stream, and it
+       * returns to quic_quicly_connect_stream (), which fills stream_data in
+       * before any callback can reach on_receive () */
       QUIC_DBG (2, "Nothing to do on locally initiated stream");
       return 0;
     }
@@ -902,8 +905,14 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
 
   if (qctx->c_s_index == QUIC_SESSION_INVALID)
     {
+      /* The stream outlives this callback with no session behind it, so drop
+       * the stream data and hand the stream back without callbacks that would
+       * reach on_receive () with an unresolvable ctx_id */
       QUIC_DBG (2, "Invalid session index on quic c_index %u",
 		qctx->c_c_index);
+      stream->callbacks = &quicly_stream_noop_callbacks;
+      clib_mem_free (stream->data);
+      stream->data = 0;
       return 0;
     }
   stream_session = session_alloc (qctx->c_thread_index);
