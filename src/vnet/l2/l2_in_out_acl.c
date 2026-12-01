@@ -122,6 +122,20 @@ static char *l2_outacl_error_strings[] = {
 #undef _
 };
 
+/* An interface past the last slot the set-tables path has grown carries no
+   table: report it as ~0 so the caller skips the table dereference. */
+static_always_inline u32
+l2_in_out_acl_table_index (in_out_acl_main_t *am, u32 is_output, u32 tid, u32 sw_if_index)
+{
+  u32 *table_index_by_sw_if_index;
+
+  table_index_by_sw_if_index = am->classify_table_index_by_sw_if_index[is_output][tid];
+
+  if (PREDICT_FALSE (sw_if_index >= vec_len (table_index_by_sw_if_index)))
+    return ~0;
+
+  return table_index_by_sw_if_index[sw_if_index];
+}
 
 static inline uword
 l2_in_out_acl_node_fn (vlib_main_t * vm,
@@ -174,39 +188,41 @@ l2_in_out_acl_node_fn (vlib_main_t * vm,
 
       sw_if_index0 =
 	vnet_buffer (b0)->sw_if_index[is_output ? VLIB_TX : VLIB_RX];
-      table_index0 =
-	am->classify_table_index_by_sw_if_index[is_output][tid][sw_if_index0];
+      table_index0 = l2_in_out_acl_table_index (am, is_output, tid, sw_if_index0);
 
       sw_if_index1 =
 	vnet_buffer (b1)->sw_if_index[is_output ? VLIB_TX : VLIB_RX];
-      table_index1 =
-	am->classify_table_index_by_sw_if_index[is_output][tid][sw_if_index1];
+      table_index1 = l2_in_out_acl_table_index (am, is_output, tid, sw_if_index1);
 
-      t0 = pool_elt_at_index (vcm->tables, table_index0);
+      if (PREDICT_TRUE (table_index0 != ~0))
+	{
+	  t0 = pool_elt_at_index (vcm->tables, table_index0);
 
-      t1 = pool_elt_at_index (vcm->tables, table_index1);
+	  if (t0->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
+	    h0 = (void *) vlib_buffer_get_current (b0) + t0->current_data_offset;
+	  else
+	    h0 = (void *) vlib_buffer_get_current (b0);
 
-      if (t0->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	h0 = (void *) vlib_buffer_get_current (b0) + t0->current_data_offset;
-      else
-	h0 = (void *) vlib_buffer_get_current (b0);
+	  vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
 
-      vnet_buffer (b0)->l2_classify.hash =
-	vnet_classify_hash_packet (t0, (u8 *) h0);
-
-      vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
-
-      if (t1->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	h1 = (void *) vlib_buffer_get_current (b1) + t1->current_data_offset;
-      else
-	h1 = (void *) vlib_buffer_get_current (b1);
-
-      vnet_buffer (b1)->l2_classify.hash =
-	vnet_classify_hash_packet (t1, (u8 *) h1);
-
-      vnet_classify_prefetch_bucket (t1, vnet_buffer (b1)->l2_classify.hash);
+	  vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+	}
 
       vnet_buffer (b0)->l2_classify.table_index = table_index0;
+
+      if (PREDICT_TRUE (table_index1 != ~0))
+	{
+	  t1 = pool_elt_at_index (vcm->tables, table_index1);
+
+	  if (t1->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
+	    h1 = (void *) vlib_buffer_get_current (b1) + t1->current_data_offset;
+	  else
+	    h1 = (void *) vlib_buffer_get_current (b1);
+
+	  vnet_buffer (b1)->l2_classify.hash = vnet_classify_hash_packet (t1, (u8 *) h1);
+
+	  vnet_classify_prefetch_bucket (t1, vnet_buffer (b1)->l2_classify.hash);
+	}
 
       vnet_buffer (b1)->l2_classify.table_index = table_index1;
 
@@ -228,21 +244,23 @@ l2_in_out_acl_node_fn (vlib_main_t * vm,
 
       sw_if_index0 =
 	vnet_buffer (b0)->sw_if_index[is_output ? VLIB_TX : VLIB_RX];
-      table_index0 =
-	am->classify_table_index_by_sw_if_index[is_output][tid][sw_if_index0];
+      table_index0 = l2_in_out_acl_table_index (am, is_output, tid, sw_if_index0);
 
-      t0 = pool_elt_at_index (vcm->tables, table_index0);
+      if (PREDICT_TRUE (table_index0 != ~0))
+	{
+	  t0 = pool_elt_at_index (vcm->tables, table_index0);
 
-      if (t0->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
-	h0 = (void *) vlib_buffer_get_current (b0) + t0->current_data_offset;
-      else
-	h0 = (void *) vlib_buffer_get_current (b0);
+	  if (t0->current_data_flag == CLASSIFY_FLAG_USE_CURR_DATA)
+	    h0 = (void *) vlib_buffer_get_current (b0) + t0->current_data_offset;
+	  else
+	    h0 = (void *) vlib_buffer_get_current (b0);
 
-      vnet_buffer (b0)->l2_classify.hash =
-	vnet_classify_hash_packet (t0, (u8 *) h0);
+	  vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
+
+	  vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+	}
 
       vnet_buffer (b0)->l2_classify.table_index = table_index0;
-      vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
 
       from++;
       n_left_from--;
