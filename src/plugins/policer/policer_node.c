@@ -531,6 +531,23 @@ static char *policer_classify_error_strings[] = {
 #undef _
 };
 
+/* A slot the feature-disable path has already cleared, and a receive
+   sw_if_index past the last configured slot, both carry no table: report
+   them as ~0 so the caller skips the table dereference. */
+static_always_inline u32
+policer_classify_table_index (policer_classify_main_t *pcm, policer_classify_table_id_t tid,
+			      u32 sw_if_index)
+{
+  u32 *table_index_by_sw_if_index;
+
+  table_index_by_sw_if_index = pcm->classify_table_index_by_sw_if_index[tid];
+
+  if (PREDICT_FALSE (sw_if_index >= vec_len (table_index_by_sw_if_index)))
+    return ~0;
+
+  return table_index_by_sw_if_index[sw_if_index];
+}
+
 static inline uword
 policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 			 policer_classify_table_id_t tid)
@@ -586,26 +603,34 @@ policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_
       h1 = b1->data;
 
       sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
-      table_index0 = pcm->classify_table_index_by_sw_if_index[tid][sw_if_index0];
+      table_index0 = policer_classify_table_index (pcm, tid, sw_if_index0);
 
       sw_if_index1 = vnet_buffer (b1)->sw_if_index[VLIB_RX];
-      table_index1 = pcm->classify_table_index_by_sw_if_index[tid][sw_if_index1];
+      table_index1 = policer_classify_table_index (pcm, tid, sw_if_index1);
 
-      t0 = pool_elt_at_index (vcm->tables, table_index0);
-
-      t1 = pool_elt_at_index (vcm->tables, table_index1);
-
-      vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
-
-      vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
-
-      vnet_buffer (b1)->l2_classify.hash = vnet_classify_hash_packet (t1, (u8 *) h1);
-
-      vnet_classify_prefetch_bucket (t1, vnet_buffer (b1)->l2_classify.hash);
-
+      /* The table index is stored even when the slot is clear, so the
+	 second pass sees the same ~0 and takes its own skip path. */
       vnet_buffer (b0)->l2_classify.table_index = table_index0;
 
       vnet_buffer (b1)->l2_classify.table_index = table_index1;
+
+      if (PREDICT_TRUE (table_index0 != ~0))
+	{
+	  t0 = pool_elt_at_index (vcm->tables, table_index0);
+
+	  vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
+
+	  vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+	}
+
+      if (PREDICT_TRUE (table_index1 != ~0))
+	{
+	  t1 = pool_elt_at_index (vcm->tables, table_index1);
+
+	  vnet_buffer (b1)->l2_classify.hash = vnet_classify_hash_packet (t1, (u8 *) h1);
+
+	  vnet_classify_prefetch_bucket (t1, vnet_buffer (b1)->l2_classify.hash);
+	}
 
       from += 2;
       n_left_from -= 2;
@@ -625,13 +650,17 @@ policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_
       h0 = b0->data;
 
       sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
-      table_index0 = pcm->classify_table_index_by_sw_if_index[tid][sw_if_index0];
-
-      t0 = pool_elt_at_index (vcm->tables, table_index0);
-      vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
+      table_index0 = policer_classify_table_index (pcm, tid, sw_if_index0);
 
       vnet_buffer (b0)->l2_classify.table_index = table_index0;
-      vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+
+      if (PREDICT_TRUE (table_index0 != ~0))
+	{
+	  t0 = pool_elt_at_index (vcm->tables, table_index0);
+	  vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
+
+	  vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+	}
 
       from++;
       n_left_from--;
