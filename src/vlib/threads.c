@@ -612,8 +612,7 @@ start_workers (vlib_main_t * vm)
     clib_mem_alloc_aligned (CLIB_CACHE_LINE_BYTES, CLIB_CACHE_LINE_BYTES);
   vgm->elog_main->lock[0] = 0;
 
-  clib_callback_data_init (&vm->vlib_node_runtime_perf_callbacks,
-			   &vm->worker_thread_main_loop_callback_lock);
+  vlib_node_runtime_perf_callbacks_init (vm, &vm->worker_thread_main_loop_callback_lock);
 
   vec_validate_aligned (vgm->vlib_mains, n_vlib_mains - 1,
 			CLIB_CACHE_LINE_BYTES);
@@ -704,10 +703,8 @@ start_workers (vlib_main_t * vm)
 			   sizeof (vm_clone->random_buffer));
 	      clib_spinlock_init
 		(&vm_clone->worker_thread_main_loop_callback_lock);
-	      clib_callback_data_init
-		(&vm_clone->vlib_node_runtime_perf_callbacks,
-		 &vm_clone->worker_thread_main_loop_callback_lock);
-
+	      vlib_node_runtime_perf_callbacks_init (
+		vm_clone, &vm_clone->worker_thread_main_loop_callback_lock);
 	      nm = &vlib_get_first_main ()->node_main;
 	      nm_clone = &vm_clone->node_main;
 	      /* fork next frames array, preserving node runtime indices */
