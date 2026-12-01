@@ -14,6 +14,10 @@
 #include <mactime/mactime.api_types.h>
 #include <mactime/mactime.api_enum.h>
 
+/* Give up after this many failed stat segment accesses instead of spinning
+   forever against a segment whose update never completes. */
+#define MACTIME_STAT_MAX_ATTEMPTS 5
+
 typedef struct
 {
   /* device database */
@@ -188,6 +192,7 @@ scrape_stats_segment (mt_main_t *mm)
   vlib_stats_entry_t *ep;
   int need_update2 = 0;
   static u32 *pool_indices;
+  u32 allow_attempts = 0, drop_attempts = 0;
   int i, j;
 
   vec_reset_length (pool_indices);
@@ -217,7 +222,13 @@ again1:
 	}
     }
 
-  stat_segment_access_start (&sa, sm);
+  if (stat_segment_access_start (&sa, sm) != STAT_SEGMENT_ACCESS_OK)
+    {
+      if (++allow_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again1;
+      clib_warning ("stat segment access failed after %u attempts", allow_attempts);
+      return -1;
+    }
 
   ep = vec_elt_at_index (sm->directory_vector, mm->ls_result1[0]);
   counters_by_thread = stat_segment_adjust (sm, ep->data);
@@ -240,7 +251,12 @@ again1:
 
   /* Ugh, segment changed during access. Try again */
   if (!stat_segment_access_end (&sa, sm))
-    goto again1;
+    {
+      if (++allow_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again1;
+      clib_warning ("stat segment changed during %u reads, giving up", allow_attempts);
+      return -1;
+    }
 
   /* Has directory been updated? */
   if (mm->ls_result2 == 0 || need_update2)
@@ -257,7 +273,13 @@ again1:
     }
 
 again2:
-  stat_segment_access_start (&sa, sm);
+  if (stat_segment_access_start (&sa, sm) != STAT_SEGMENT_ACCESS_OK)
+    {
+      if (++drop_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again2;
+      clib_warning ("stat segment access failed after %u attempts", drop_attempts);
+      return -1;
+    }
 
   ep = vec_elt_at_index (sm->directory_vector, mm->ls_result2[0]);
   counters_by_thread = stat_segment_adjust (sm, ep->data);
@@ -279,7 +301,12 @@ again2:
     }
   /* Ugh, segment changed during access. Try again */
   if (!stat_segment_access_end (&sa, sm))
-    goto again2;
+    {
+      if (++drop_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again2;
+      clib_warning ("stat segment changed during %u reads, giving up", drop_attempts);
+      return -1;
+    }
 
   return 0;
 }

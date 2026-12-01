@@ -24,6 +24,10 @@
 sflow_main_t sflow_main;
 vlib_log_class_t sflow_logger;
 
+/* Give up after this many failed stat segment reads instead of retrying
+   forever against a segment whose update never completes. */
+#define SFLOW_STAT_MAX_ATTEMPTS 5
+
 static void
 sflow_stat_segment_client_init (void)
 {
@@ -122,7 +126,7 @@ startsWith (u8 *str, char *prefix)
   return false;
 }
 
-static void
+static int
 update_counters (sflow_main_t *smp, sflow_per_interface_data_t *sfif)
 {
   vnet_sw_interface_t *sw =
@@ -132,14 +136,19 @@ update_counters (sflow_main_t *smp, sflow_per_interface_data_t *sfif)
   // This gives us a list of stat integers
   u32 *stats = stat_segment_ls (NULL);
   stat_segment_data_t *res = NULL;
+  u32 attempts = 0;
   // read vector of stat_segment_data_t objects
 retry:
   res = stat_segment_dump (stats);
   if (res == NULL)
     {
-      /* Memory layout has changed */
-      if (stats)
-	vec_free (stats);
+      /* Memory layout has changed or the segment access timed out */
+      if (++attempts >= SFLOW_STAT_MAX_ATTEMPTS)
+	{
+	  vec_free (stats);
+	  return -1;
+	}
+      vec_free (stats);
       stats = stat_segment_ls (NULL);
       goto retry;
     }
@@ -226,6 +235,7 @@ retry:
   if (SFLOWUS_send (ust) < 0)
     smp->csample_send_drops++;
   smp->csample_send++;
+  return 0;
 }
 
 static u32
@@ -261,6 +271,7 @@ counter_polling_check (sflow_main_t *smp)
 {
   // see if we should poll one or more interfaces
   int polled = 0;
+  u8 segment_failed = 0;
   for (int ii = 0; ii < vec_len (smp->per_interface_data); ii++)
     {
       sflow_per_interface_data_t *sfif =
@@ -270,11 +281,18 @@ counter_polling_check (sflow_main_t *smp)
 	   || (smp->now_mono_S % smp->pollingS) ==
 		(sfif->hw_if_index % smp->pollingS)))
 	{
-	  update_counters (smp, sfif);
+	  if (update_counters (smp, sfif))
+	    {
+	      segment_failed = 1;
+	      break;
+	    }
 	  sfif->polled++;
 	  polled++;
 	}
     }
+  if (segment_failed)
+    SFLOW_WARN ("stat segment unreadable, skipping remaining interface "
+		"polls this tick");
   return polled;
 }
 
