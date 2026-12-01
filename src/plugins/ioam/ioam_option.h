@@ -13,11 +13,12 @@
 #include <ioam/lib-trace/trace_util.h>
 
 /*
- * The scan that dispatches an option handler checks that the option header
- * is readable, but it never bounds the option's declared data length against
- * the buffer, and it passes no length down. Both the length and everything
- * the handler derives its write position from can therefore come off the
- * wire, so a handler that stores a computed span has to ask first.
+ * An option's declared length is what the packet says the option's data
+ * occupies. The scans that dispatch handlers bound that declared length at
+ * most, and only against the hop-by-hop header, so an option may declare
+ * fewer bytes than the fixed-size structure a handler casts it to. A handler
+ * that dereferences such a structure, for a read or for a store, therefore
+ * has to check that the declared data covers it.
  *
  * opt is the {u8 type, u8 length} header that starts every iOAM option;
  * opt_data_len is the length field the packet declared for the data that
@@ -38,9 +39,10 @@ ioam_option_fits (const void *opt, u8 opt_data_len, const u8 *buffer_end, u32 of
 
 /*
  * Non-zero when the option declares room for a fixed-size packed option
- * structure and the data it declares ends inside the buffer. A handler that
- * casts an option to such a structure asks this before reading or storing it,
- * because the scan neither bounds the declared data length nor passes it down.
+ * structure and the data it declares ends inside the buffer. Every handler
+ * that casts an option to such a structure asks this before touching it,
+ * because the declared length is the packet's claim, not a guarantee that
+ * the structure fits.
  */
 static_always_inline int
 ioam_option_holds_struct (const void *opt, u8 opt_data_len, const u8 *buffer_end, u32 struct_size)
