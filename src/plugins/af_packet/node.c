@@ -19,10 +19,13 @@
 #include <af_packet/af_packet.h>
 #include <vnet/devices/virtio/virtio_std.h>
 
-#define foreach_af_packet_input_error                                         \
-  _ (PARTIAL_PKT, "partial packet")                                           \
-  _ (TIMEDOUT_BLK, "timed out block")                                         \
-  _ (TOTAL_RECV_BLK, "total received block")
+#define foreach_af_packet_input_error                                                              \
+  _ (PARTIAL_PKT, "partial packet")                                                                \
+  _ (TIMEDOUT_BLK, "timed out block")                                                              \
+  _ (TOTAL_RECV_BLK, "total received block")                                                       \
+  _ (CSUM_OFFSET, "header offset beyond packet length -- packet drop")                             \
+  _ (VNET_HDR, "virtio header outside the frame -- packet drop")                                   \
+  _ (FRAME_OFFSET, "frame or payload outside the block -- block drop")
 typedef enum
 {
 #define _(f,s) AF_PACKET_INPUT_ERROR_##f,
@@ -145,16 +148,29 @@ fill_gso_offload (vlib_buffer_t *b, u32 gso_size, u8 l4_hdr_sz)
   vnet_buffer2 (b)->gso_l4_hdr_sz = l4_hdr_sz;
 }
 
-static_always_inline void
-fill_cksum_offload (vlib_buffer_t *b, u8 *l4_hdr_sz, u8 is_ip)
+/*
+ * Returns 0 when a header offset chosen by the peer does not fit in len, the
+ * number of payload bytes the frame actually carries, in which case the frame
+ * must be dropped instead of handed on with offload flags set from it. The
+ * checks are ordered the way igmp_input_report_v3_length in
+ * src/plugins/igmp/igmp_input.c orders its walk: compare the offset against
+ * len before the header at that offset is read, and use the length of the
+ * layer that was just validated to find the next offset.
+ */
+static_always_inline u8
+fill_cksum_offload (vlib_buffer_t *b, u8 *l4_hdr_sz, u8 is_ip, u32 len)
 {
   vnet_buffer_oflags_t oflags = 0;
   u16 l2hdr_sz = 0;
   u16 ethertype = 0;
+  u16 l4_hdr_offset = 0;
   u8 l4_proto = 0;
 
   if (is_ip)
     {
+      if (PREDICT_FALSE (len < sizeof (ip4_header_t)))
+	return 0;
+
       switch (b->data[0] & 0xf0)
 	{
 	case 0x40:
@@ -167,18 +183,28 @@ fill_cksum_offload (vlib_buffer_t *b, u8 *l4_hdr_sz, u8 is_ip)
     }
   else
     {
-      ethernet_header_t *eth = (ethernet_header_t *) b->data;
+      ethernet_header_t *eth;
+
+      if (PREDICT_FALSE (len < sizeof (ethernet_header_t)))
+	return 0;
+
+      eth = (ethernet_header_t *) b->data;
       ethertype = clib_net_to_host_u16 (eth->type);
       l2hdr_sz = sizeof (ethernet_header_t);
+
       if (ethernet_frame_is_tagged (ethertype))
 	{
 	  ethernet_vlan_header_t *vlan = (ethernet_vlan_header_t *) (eth + 1);
 
+	  if (PREDICT_FALSE (len < l2hdr_sz + sizeof (*vlan)))
+	    return 0;
 	  ethertype = clib_net_to_host_u16 (vlan->type);
 	  l2hdr_sz += sizeof (*vlan);
 	  if (ethertype == ETHERNET_TYPE_VLAN)
 	    {
 	      vlan++;
+	      if (PREDICT_FALSE (len < l2hdr_sz + sizeof (*vlan)))
+		return 0;
 	      ethertype = clib_net_to_host_u16 (vlan->type);
 	      l2hdr_sz += sizeof (*vlan);
 	    }
@@ -190,8 +216,15 @@ fill_cksum_offload (vlib_buffer_t *b, u8 *l4_hdr_sz, u8 is_ip)
 
   if (ethertype == ETHERNET_TYPE_IP4)
     {
-      ip4_header_t *ip4 = (ip4_header_t *) (b->data + l2hdr_sz);
-      vnet_buffer (b)->l4_hdr_offset = l2hdr_sz + ip4_header_bytes (ip4);
+      ip4_header_t *ip4;
+
+      if (PREDICT_FALSE (len < l2hdr_sz + sizeof (ip4_header_t)))
+	return 0;
+      ip4 = (ip4_header_t *) (b->data + l2hdr_sz);
+      l4_hdr_offset = l2hdr_sz + ip4_header_bytes (ip4);
+      if (PREDICT_FALSE (l4_hdr_offset < l2hdr_sz + sizeof (ip4_header_t) || l4_hdr_offset > len))
+	return 0;
+      vnet_buffer (b)->l4_hdr_offset = l4_hdr_offset;
       b->flags |= (VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L2_HDR_OFFSET_VALID |
 		   VNET_BUFFER_F_L3_HDR_OFFSET_VALID |
 		   VNET_BUFFER_F_L4_HDR_OFFSET_VALID);
@@ -200,43 +233,77 @@ fill_cksum_offload (vlib_buffer_t *b, u8 *l4_hdr_sz, u8 is_ip)
     }
   else if (ethertype == ETHERNET_TYPE_IP6)
     {
-      ip6_header_t *ip6 = (ip6_header_t *) (b->data + l2hdr_sz);
-      b->flags |= (VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L2_HDR_OFFSET_VALID |
-		   VNET_BUFFER_F_L3_HDR_OFFSET_VALID |
-		   VNET_BUFFER_F_L4_HDR_OFFSET_VALID);
-      u16 ip6_hdr_len = sizeof (ip6_header_t);
+      ip6_header_t *ip6;
 
+      if (PREDICT_FALSE (len < l2hdr_sz + sizeof (ip6_header_t)))
+	return 0;
+      ip6 = (ip6_header_t *) (b->data + l2hdr_sz);
+      l4_hdr_offset = l2hdr_sz + sizeof (ip6_header_t);
+
+      /*
+       * Each extension header is bounded against len before its length is
+       * read, and the loop stops on any header it cannot read in full, so a
+       * chain of headers cannot walk past the payload.
+       */
       if (ip6_ext_hdr (ip6->protocol))
 	{
-	  ip6_ext_header_t *p = (void *) (ip6 + 1);
-	  ip6_hdr_len += ip6_ext_header_len (p);
-	  while (ip6_ext_hdr (p->next_hdr))
+	  ip6_ext_header_t *p = (ip6_ext_header_t *) (ip6 + 1);
+
+	  while (1)
 	    {
-	      ip6_hdr_len += ip6_ext_header_len (p);
+	      u16 ext_sz;
+
+	      if (PREDICT_FALSE (l4_hdr_offset + sizeof (*p) > len))
+		return 0;
+
+	      ext_sz = ip6_ext_header_len (p);
+	      if (PREDICT_FALSE (l4_hdr_offset + ext_sz > len))
+		return 0;
+
+	      l4_hdr_offset += ext_sz;
+
+	      if (!ip6_ext_hdr (p->next_hdr))
+		{
+		  l4_proto = p->next_hdr;
+		  break;
+		}
 	      p = ip6_ext_next_header (p);
 	    }
-	  l4_proto = p->next_hdr;
 	}
       else
 	l4_proto = ip6->protocol;
-      vnet_buffer (b)->l4_hdr_offset = l2hdr_sz + ip6_hdr_len;
+
+      vnet_buffer (b)->l4_hdr_offset = l4_hdr_offset;
+      b->flags |= (VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L2_HDR_OFFSET_VALID |
+		   VNET_BUFFER_F_L3_HDR_OFFSET_VALID | VNET_BUFFER_F_L4_HDR_OFFSET_VALID);
     }
 
   if (l4_proto == IP_PROTOCOL_TCP)
     {
+      tcp_header_t *tcp;
+      u16 tcp_hdr_sz;
+
+      if (PREDICT_FALSE (len - l4_hdr_offset < sizeof (tcp_header_t)))
+	return 0;
+      tcp = (tcp_header_t *) (b->data + l4_hdr_offset);
+      tcp_hdr_sz = tcp_header_bytes (tcp);
+      if (PREDICT_FALSE (tcp_hdr_sz < sizeof (tcp_header_t) || tcp_hdr_sz > len - l4_hdr_offset))
+	return 0;
       oflags |= VNET_BUFFER_OFFLOAD_F_TCP_CKSUM;
-      tcp_header_t *tcp =
-	(tcp_header_t *) (b->data + vnet_buffer (b)->l4_hdr_offset);
-      *l4_hdr_sz = tcp_header_bytes (tcp);
+      *l4_hdr_sz = tcp_hdr_sz;
     }
   else if (l4_proto == IP_PROTOCOL_UDP)
     {
+      if (PREDICT_FALSE (len - l4_hdr_offset < sizeof (udp_header_t)))
+	return 0;
       oflags |= VNET_BUFFER_OFFLOAD_F_UDP_CKSUM;
       *l4_hdr_sz = sizeof (udp_header_t);
     }
 
   if (oflags)
     vnet_buffer_offload_flags_set (b, oflags);
+
+  return 1;
 }
 
 always_inline uword
@@ -261,6 +328,9 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
   clib_thread_index_t thread_index = vm->thread_index;
   u32 n_buffer_bytes = vlib_buffer_get_default_data_size (vm);
   u32 min_bufs = rx_queue->rx_req->req3.tp_frame_size / n_buffer_bytes;
+  u32 frame_size = rx_queue->rx_req->req3.tp_frame_size;
+  u32 block_size = rx_queue->rx_req->req3.tp_block_size;
+  u32 hdr_v3_sz = sizeof (tpacket3_hdr_t);
   u32 num_pkts = 0;
   u32 rx_frame_offset = 0;
   block_desc_t *bd = 0;
@@ -295,14 +365,36 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    timedout_blk++;
 	}
 
+      /*
+       * The block header names the frame count and the offset of the first
+       * frame, and each frame header names the offset of the next one, all
+       * written by the peer through the kernel. This check runs before
+       * num_pkts sizes anything: an unchecked count either asks the vector to
+       * grow to the size of the number itself, or, with n_free_bufs already
+       * large, wraps n_free_bufs + n_required - 1 and hands vlib_buffer_alloc
+       * a start past the vector with a count bigger than it. A first frame
+       * whose header does not fit in the block, and a count the rest of the
+       * block cannot hold, therefore give the block back to the kernel unread.
+       */
+      if (PREDICT_FALSE (rx_frame_offset > block_size || block_size - rx_frame_offset < hdr_v3_sz ||
+			 num_pkts > (block_size - rx_frame_offset) / hdr_v3_sz))
+	{
+	  vlib_error_count (vm, node->node_index, AF_PACKET_INPUT_ERROR_FRAME_OFFSET, num_pkts);
+	  rx_queue->is_rx_pending = 0;
+	  bd->hdr.bh1.block_status = TP_STATUS_KERNEL;
+	  rx_queue->next_rx_block = (block + 1) % block_nr;
+	  goto done;
+	}
+
       n_required = clib_max (num_pkts, VLIB_FRAME_SIZE);
       n_free_bufs = vec_len (apm->rx_buffers[thread_index]);
       if (PREDICT_FALSE (n_free_bufs < n_required))
 	{
-	  vec_validate (apm->rx_buffers[thread_index],
-			n_required + n_free_bufs - 1);
-	  n_free_bufs += vlib_buffer_alloc (
-	    vm, &apm->rx_buffers[thread_index][n_free_bufs], n_required);
+	  /* The index is formed at uword width so no magnitude of
+	   * n_required and n_free_bufs can wrap it. */
+	  vec_validate (apm->rx_buffers[thread_index], (uword) n_free_bufs + n_required - 1);
+	  n_free_bufs +=
+	    vlib_buffer_alloc (vm, &apm->rx_buffers[thread_index][n_free_bufs], n_required);
 	  vec_set_len (apm->rx_buffers[thread_index], n_free_bufs);
 	}
 
@@ -315,19 +407,65 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	  while (num_pkts && n_left_to_next && (n_free_bufs >= min_bufs))
 	    {
+	      u32 next_offset, avail;
+	      u8 frame_bad = 0;
+
 	      tph = (tpacket3_hdr_t *) (block_start + rx_frame_offset);
 
-	      if (num_pkts > 1)
-		CLIB_PREFETCH (block_start + rx_frame_offset +
-				 tph->tp_next_offset,
+	      next_offset = (num_pkts > 1) ? tph->tp_next_offset : 0;
+
+	      /* Prefetch the next frame header, but only once the offset has
+	       * been shown to name one inside this block. */
+	      if (num_pkts > 1 && next_offset && rx_frame_offset <= block_size &&
+		  block_size - rx_frame_offset >= hdr_v3_sz &&
+		  next_offset <= block_size - rx_frame_offset - hdr_v3_sz)
+		CLIB_PREFETCH (block_start + rx_frame_offset + next_offset,
 			       2 * CLIB_CACHE_LINE_BYTES, LOAD);
 
 	      vlib_buffer_t *b0 = 0, *first_b0 = 0, *prev_b0 = 0;
 	      vnet_virtio_net_hdr_t *vnet_hdr = 0;
 	      u32 data_len = tph->tp_snaplen;
+	      u32 payload_off = tph->tp_mac;
 	      u32 offset = 0;
 	      u32 bi0 = ~0, first_bi0 = ~0;
 	      u8 l4_hdr_sz = 0;
+
+	      /*
+	       * tp_mac is the offset of the payload from the frame header, so
+	       * it decides both where the payload is read and where the
+	       * virtio-net header in front of it starts. Both reads are
+	       * bounded by avail: the frame size the ring was created with,
+	       * capped at what is left of the block after this frame header.
+	       */
+	      avail = clib_min (frame_size, block_size - rx_frame_offset);
+
+	      if (PREDICT_FALSE (is_cksum_gso_enabled &&
+				 payload_off < sizeof (vnet_virtio_net_hdr_t)))
+		{
+		  vlib_error_count (vm, node->node_index, AF_PACKET_INPUT_ERROR_VNET_HDR, 1);
+		  vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
+						   VNET_INTERFACE_COUNTER_DROP,
+						 vm->thread_index, sw_if_index, 1);
+		  goto next_packet;
+		}
+
+	      /*
+	       * The copy loop rebuilds a stripped VLAN tag by copying the
+	       * ethernet header ahead of the payload, so a frame shorter than
+	       * that header cannot be reconstructed: bytes_to_copy -
+	       * bytes_copied would underflow into a copy far larger than the
+	       * frame.
+	       */
+	      if (PREDICT_FALSE (payload_off > avail || data_len > avail - payload_off ||
+				 ((tph->tp_status & TP_STATUS_VLAN_VALID) &&
+				  data_len < sizeof (ethernet_header_t))))
+		{
+		  vlib_error_count (vm, node->node_index, AF_PACKET_INPUT_ERROR_FRAME_OFFSET, 1);
+		  vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
+						   VNET_INTERFACE_COUNTER_DROP,
+						 vm->thread_index, sw_if_index, 1);
+		  frame_bad = 1;
+		}
 
 	      if (is_cksum_gso_enabled)
 		vnet_hdr =
@@ -336,12 +474,14 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	      /* A zero snaplen means the kernel captured no payload: the copy
 	       * loop below would not run and would leave first_bi0 and
-	       * first_b0 uninitialised. */
-	      if (PREDICT_FALSE (data_len == 0))
+	       * first_b0 uninitialised. A frame already rejected above has been
+	       * counted, so it is not counted again here. */
+	      if (PREDICT_FALSE (frame_bad || data_len == 0))
 		{
-		  vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
-						   VNET_INTERFACE_COUNTER_DROP,
-						 vm->thread_index, sw_if_index, 1);
+		  if (PREDICT_TRUE (!frame_bad))
+		    vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
+						     VNET_INTERFACE_COUNTER_DROP,
+						   vm->thread_index, sw_if_index, 1);
 		  goto next_packet;
 		}
 
@@ -415,12 +555,21 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      first_bi0 = bi0;
 		      if (is_cksum_gso_enabled)
 			{
-			  if (vnet_hdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)
-			    fill_cksum_offload (first_b0, &l4_hdr_sz, is_ip);
-			  if (vnet_hdr->gso_type & (VIRTIO_NET_HDR_GSO_TCPV4 |
-						    VIRTIO_NET_HDR_GSO_TCPV6))
-			    fill_gso_offload (first_b0, vnet_hdr->gso_size,
-					      l4_hdr_sz);
+			  if (vnet_hdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM &&
+			      !fill_cksum_offload (first_b0, &l4_hdr_sz, is_ip,
+						   bytes_to_copy + vlan_len))
+			    {
+			      vlib_error_count (vm, node->node_index,
+						AF_PACKET_INPUT_ERROR_CSUM_OFFSET, 1);
+			      vlib_increment_simple_counter (
+				vnet_get_main ()->interface_main.sw_if_counters +
+				  VNET_INTERFACE_COUNTER_DROP,
+				vm->thread_index, sw_if_index, 1);
+			      frame_bad = 1;
+			    }
+			  if (!frame_bad && vnet_hdr->gso_type &
+					      (VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_TCPV6))
+			    fill_gso_offload (first_b0, vnet_hdr->gso_size, l4_hdr_sz);
 			}
 		    }
 		  else
@@ -436,8 +585,11 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      to_next += 1;
 	      n_left_to_next--;
 
-	      /* drop partial packets */
-	      if (PREDICT_FALSE (tph->tp_len != tph->tp_snaplen))
+	      /* drop partial packets, and frames whose header offsets the
+	       * checksum helper rejected */
+	      if (PREDICT_FALSE (frame_bad))
+		next0 = VNET_DEVICE_INPUT_NEXT_DROP;
+	      else if (PREDICT_FALSE (tph->tp_len != tph->tp_snaplen))
 		{
 		  next0 = VNET_DEVICE_INPUT_NEXT_DROP;
 		  first_b0->error =
@@ -506,7 +658,22 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    next_packet:
 	      /* next packet */
 	      num_pkts--;
-	      rx_frame_offset += tph->tp_next_offset;
+	      rx_frame_offset += next_offset;
+
+	      /*
+	       * tp_next_offset is the peer's offset to the next frame header.
+	       * When it does not leave room for one, the rest of the block is
+	       * unreadable, so the frames left in it are given up together with
+	       * the block instead of being read from past the block end.
+	       */
+	      if (PREDICT_FALSE (num_pkts && (rx_frame_offset > block_size ||
+					      block_size - rx_frame_offset < hdr_v3_sz)))
+		{
+		  vlib_error_count (vm, node->node_index, AF_PACKET_INPUT_ERROR_FRAME_OFFSET,
+				    num_pkts);
+		  num_pkts = 0;
+		  break;
+		}
 	    }
 
 	  vlib_put_next_frame (vm, node, next_index, n_left_to_next);
@@ -606,9 +773,43 @@ af_packet_v2_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	{
 	  vnet_virtio_net_hdr_t *vnet_hdr = 0;
 	  u32 data_len = tph->tp_snaplen;
+	  u32 payload_off = tph->tp_mac;
 	  u32 offset = 0;
 	  u32 bi0 = 0, first_bi0 = 0;
 	  u8 l4_hdr_sz = 0;
+	  u8 frame_bad = 0;
+
+	  /*
+	   * tp_mac is the offset of the payload from the frame header, so it
+	   * decides both where the payload is read and where the virtio-net
+	   * header in front of it starts. Both reads are bounded by frame_size,
+	   * the frame size the ring was created with, so a peer cannot point
+	   * either read outside the ring.
+	   *
+	   * The copy loop rebuilds a stripped VLAN tag by copying the ethernet
+	   * header ahead of the payload, so a frame shorter than that header
+	   * cannot be reconstructed: bytes_to_copy - bytes_copied would
+	   * underflow into a copy far larger than the frame.
+	   */
+	  if (PREDICT_FALSE (
+		payload_off > frame_size || data_len > frame_size - payload_off ||
+		((tph->tp_status & TP_STATUS_VLAN_VALID) && data_len < sizeof (ethernet_header_t))))
+	    {
+	      vlib_error_count (vm, node->node_index, AF_PACKET_INPUT_ERROR_FRAME_OFFSET, 1);
+	      vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
+					       VNET_INTERFACE_COUNTER_DROP,
+					     vm->thread_index, sw_if_index, 1);
+	      frame_bad = 1;
+	    }
+
+	  if (PREDICT_FALSE (is_cksum_gso_enabled && payload_off < sizeof (vnet_virtio_net_hdr_t)))
+	    {
+	      vlib_error_count (vm, node->node_index, AF_PACKET_INPUT_ERROR_VNET_HDR, 1);
+	      vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
+					       VNET_INTERFACE_COUNTER_DROP,
+					     vm->thread_index, sw_if_index, 1);
+	      goto next_packet;
+	    }
 
 	  if (is_cksum_gso_enabled)
 	    vnet_hdr =
@@ -618,11 +819,12 @@ af_packet_v2_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  /* A zero snaplen means the kernel captured no payload: the copy
 	   * loop below would not run and would leave first_bi0 and
 	   * first_b0 uninitialised. */
-	  if (PREDICT_FALSE (data_len == 0))
+	  if (PREDICT_FALSE (frame_bad || data_len == 0))
 	    {
-	      vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
-					       VNET_INTERFACE_COUNTER_DROP,
-					     vm->thread_index, sw_if_index, 1);
+	      if (PREDICT_TRUE (!frame_bad))
+		vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
+						 VNET_INTERFACE_COUNTER_DROP,
+					       vm->thread_index, sw_if_index, 1);
 	      goto next_packet;
 	    }
 
@@ -681,12 +883,21 @@ af_packet_v2_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 		  if (is_cksum_gso_enabled)
 		    {
-		      if (vnet_hdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)
-			fill_cksum_offload (first_b0, &l4_hdr_sz, is_ip);
-		      if (vnet_hdr->gso_type & (VIRTIO_NET_HDR_GSO_TCPV4 |
-						VIRTIO_NET_HDR_GSO_TCPV6))
-			fill_gso_offload (first_b0, vnet_hdr->gso_size,
-					  l4_hdr_sz);
+		      if (vnet_hdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM &&
+			  !fill_cksum_offload (first_b0, &l4_hdr_sz, is_ip,
+					       bytes_to_copy + vlan_len))
+			{
+			  vlib_error_count (vm, node->node_index, AF_PACKET_INPUT_ERROR_CSUM_OFFSET,
+					    1);
+			  vlib_increment_simple_counter (
+			    vnet_get_main ()->interface_main.sw_if_counters +
+			      VNET_INTERFACE_COUNTER_DROP,
+			    vm->thread_index, sw_if_index, 1);
+			  frame_bad = 1;
+			}
+		      if (!frame_bad && vnet_hdr->gso_type &
+					  (VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_TCPV6))
+			fill_gso_offload (first_b0, vnet_hdr->gso_size, l4_hdr_sz);
 		    }
 		}
 	      else
@@ -702,8 +913,10 @@ af_packet_v2_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  to_next += 1;
 	  n_left_to_next--;
 
+	  if (PREDICT_FALSE (frame_bad))
+	    next0 = VNET_DEVICE_INPUT_NEXT_DROP;
 	  /* drop partial packets */
-	  if (PREDICT_FALSE (tph->tp_len != tph->tp_snaplen))
+	  else if (PREDICT_FALSE (tph->tp_len != tph->tp_snaplen))
 	    {
 	      next0 = VNET_DEVICE_INPUT_NEXT_DROP;
 	      first_b0->error =

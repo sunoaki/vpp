@@ -17,6 +17,9 @@
 #define foreach_tap_rx_error                                                                       \
   _ (BUFFER_ALLOC, "buffer alloc error")                                                           \
   _ (FULL_RX_QUEUE, "full rx queue (driver tx drop)")                                              \
+  _ (USED_RING_IDX, "rx used ring index outside the ring -- packets drop")                         \
+  _ (USED_RING_ENTRY, "rx used ring entry outside the ring -- packet drop")                        \
+  _ (DESC_CHAIN, "rx descriptor chain outside the ring -- packet drop")                            \
   _ (CSUM_OFFSET, "header offset beyond packet length -- packet drop")
 
 typedef enum
@@ -245,13 +248,34 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
 {
   const int hdr_sz = VIRTIO_NET_HDR_SZ;
   u32 n_rx_packets = 0;
-  u16 n_left, mask, last = rxq->last_used_idx;
+  u16 n_left, used, mask, last = rxq->last_used_idx;
   vlib_buffer_template_t bt;
   u8 off = is_tun ? TUN_DATA_OFFSET : 0;
   vnet_virtio_vring_used_elem_t *ring = rxq->used->ring;
   u32 *ring_buffers = rxq->buffers;
 
-  n_left = __atomic_load_n (&rxq->used->idx, __ATOMIC_ACQUIRE) - last;
+  /*
+   * used->idx is a peer-written u16 counter that advances modulo 2^16, and
+   * last_used_idx is the value this node last consumed, so the difference is
+   * the number of entries published and not yet walked. Two invariants hold
+   * for a conforming peer: it cannot publish more than queue_size entries
+   * before this node consumes them, and it cannot publish an entry for a
+   * descriptor it no longer holds, so the count can never exceed
+   * desc_in_use. A difference that breaks either, including one produced by
+   * a rewound idx wrapping the subtraction, says the ring no longer matches
+   * what this node handed out. No resync is attempted: moving last forward
+   * would skip buffers still owned by the peer, and moving it back would walk
+   * entries already consumed and free their buffers twice, so the ring is
+   * left alone until the peer restores it.
+   */
+  used = __atomic_load_n (&rxq->used->idx, __ATOMIC_ACQUIRE);
+  n_left = used - last;
+
+  if (PREDICT_FALSE (n_left > rxq->queue_size || n_left > rxq->desc_in_use))
+    {
+      vlib_error_count (vm, node->node_index, TAP_RX_ERROR_USED_RING_IDX, 1);
+      return 0;
+    }
 
   if (n_left == 0)
     return 0;
@@ -266,11 +290,36 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
   while (n_left && n_rx_packets < VLIB_FRAME_SIZE)
     {
       vnet_virtio_vring_used_elem_t *e = ring + (last & mask);
-      u32 bi0 = ring_buffers[e->id];
       vlib_buffer_t *b0;
       vnet_virtio_net_hdr_v1_t *hdr;
       u16 num_buffers;
       u16 len, parse_len;
+      u32 bi0;
+      u8 drop = 0;
+      u32 drop_error = TAP_RX_ERROR_CSUM_OFFSET;
+
+      /*
+       * e->id names an entry of rxq->buffers, which holds queue_size entries,
+       * and only ids below that were ever handed to the peer. An id at or
+       * above it names no buffer this node owns, so the entry is consumed to
+       * keep the walk aligned with the used ring and counted, but no buffer
+       * is looked up or freed for it.
+       */
+      if (PREDICT_FALSE (e->id >= rxq->queue_size))
+	{
+	  vlib_error_count (vm, node->node_index, TAP_RX_ERROR_USED_RING_ENTRY, 1);
+	  vlib_increment_simple_counter (vnet_main.interface_main.sw_if_counters +
+					   VNET_INTERFACE_COUNTER_DROP,
+					 vm->thread_index, tif->sw_if_index, 1);
+	  /* The entry is returned even though its buffer is not, so the
+	   * outstanding count still tracks the descriptors the peer holds. */
+	  rxq->desc_in_use--;
+	  n_left--;
+	  last++;
+	  continue;
+	}
+
+      bi0 = ring_buffers[e->id];
 
       /* The host reports the frame length; it must at least cover the
        * virtio-net header, or subtracting hdr_sz underflows len. */
@@ -302,43 +351,108 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
        */
       parse_len = clib_min (len, vlib_buffer_get_default_data_size (vm) - off);
 
-      /* if multisegment packet */
-      if (PREDICT_FALSE (num_buffers > 1))
+      /*
+       * num_buffers is the peer's count of descriptors the frame occupies. It
+       * travels in the packet's virtio-net header, so it is ordinary packet
+       * data. n_left - 1 entries and desc_in_use - 1 descriptors remain after
+       * the head, and both are u16, so a count above either would wrap the
+       * decrements in the chain walk and keep it reading entries that do not
+       * belong to the frame. A frame claiming more than the ring can supply is
+       * dropped instead of followed.
+       */
+      if (PREDICT_FALSE (num_buffers > 1 &&
+			 num_buffers - 1 > clib_min (n_left - 1, rxq->desc_in_use - 1)))
 	{
-	  vlib_buffer_t *pb, *cb;
-	  pb = b0;
+	  drop = 1;
+	  drop_error = TAP_RX_ERROR_DESC_CHAIN;
+	}
+
+      /* if multisegment packet */
+      if (PREDICT_FALSE (!drop && num_buffers > 1))
+	{
+	  vlib_buffer_t *pb = b0, *cb;
 	  u32 tlnifb = 0;
-	  while (num_buffers > 1)
+	  u16 chain_left = num_buffers - 1;
+
+	  while (chain_left)
 	    {
 	      last++;
 	      e = &ring[last & mask];
-	      u32 cbi = ring_buffers[e->id];
-	      u16 clen = e->len;
-	      cb = vlib_get_buffer (vm, cbi);
 
-	      /* current buffer */
-	      cb->current_data = -hdr_sz + off;
-	      cb->current_length = clen;
+	      /*
+	       * The chain entry id carries the same bound as the head entry:
+	       * the peer can only name buffers this node handed out, so an id
+	       * outside the table is not a buffer to link. Only the entry is
+	       * consumed here; the segments linked so far hang off b0 and the
+	       * drop path below frees them from there.
+	       */
+	      if (PREDICT_FALSE (e->id >= rxq->queue_size))
+		{
+		  drop = 1;
+		  drop_error = TAP_RX_ERROR_DESC_CHAIN;
+		  chain_left--;
+		  rxq->desc_in_use--;
+		  n_left--;
+		  break;
+		}
 
-	      /* previous buffer */
-	      pb->next_buffer = cbi;
-	      pb->flags |= VLIB_BUFFER_NEXT_PRESENT;
+	      {
+		u32 cbi = ring_buffers[e->id];
+		u16 clen = e->len;
 
-	      /* first buffer */
-	      tlnifb += clen;
+		cb = vlib_get_buffer (vm, cbi);
 
-	      pb = cb;
+		/* current buffer */
+		cb->current_data = -hdr_sz + off;
+		cb->current_length = clen;
+
+		/* previous buffer */
+		pb->next_buffer = cbi;
+		pb->flags |= VLIB_BUFFER_NEXT_PRESENT;
+
+		/* first buffer */
+		tlnifb += clen;
+
+		pb = cb;
+		rxq->desc_in_use--;
+		chain_left--;
+		n_left--;
+	      }
+	    }
+
+	  /*
+	   * A bad entry ended the walk above. The peer still published the
+	   * rest of the chain into the used ring, so those entries are
+	   * consumed too and the walk stays aligned with the ring. None of
+	   * them was linked, so the drop path frees only what hangs off b0.
+	   */
+	  while (chain_left)
+	    {
+	      last++;
 	      rxq->desc_in_use--;
-	      num_buffers--;
+	      chain_left--;
 	      n_left--;
 	    }
+
 	  b0->total_length_not_including_first_buffer = tlnifb;
 	  len += tlnifb;
 	}
 
-      if (PREDICT_FALSE (!tap_rx_offloads (b0, hdr, parse_len, is_tun)))
+      /*
+       * drop is set when the frame claimed more descriptors than the ring can
+       * supply, when a chain entry named no buffer, or when a header offset
+       * the peer chose does not fit the payload. All three mean the frame
+       * cannot be handed on, so they share the path below.
+       */
+      if (PREDICT_FALSE (!drop && !tap_rx_offloads (b0, hdr, parse_len, is_tun)))
 	{
-	  vlib_error_count (vm, node->node_index, TAP_RX_ERROR_CSUM_OFFSET, 1);
+	  drop = 1;
+	  drop_error = TAP_RX_ERROR_CSUM_OFFSET;
+	}
+
+      if (PREDICT_FALSE (drop))
+	{
+	  vlib_error_count (vm, node->node_index, drop_error, 1);
 	  vlib_increment_simple_counter (vnet_main.interface_main.sw_if_counters +
 					   VNET_INTERFACE_COUNTER_DROP,
 					 vm->thread_index, tif->sw_if_index, 1);
