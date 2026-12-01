@@ -780,6 +780,12 @@ quic_quicly_on_quic_session_accepted (quic_ctx_t *ctx)
   if (PREDICT_FALSE (!lctx))
     {
       QUIC_DBG (2, "Refusing accept, listener %u ctx is gone", ctx->listener_ctx_id);
+      /* quic_quicly_try_establish () sets READY before resuming the accept, and
+       * with no app session to confirm the close the READY arm of
+       * quic_quicly_connection_closed () would park the ctx for good. Restore
+       * the state the initial accept path has, so the close reaches
+       * quic_quicly_connection_delete () and releases the connection. */
+      ctx->conn_state = QUIC_CONN_STATE_OPENED;
       quic_quicly_conn_app_init_failed (ctx, "listener closed");
       return;
     }
