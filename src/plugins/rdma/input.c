@@ -13,7 +13,8 @@
 
 #define foreach_rdma_input_error                                                                   \
   _ (BUFFER_ALLOC, "buffer alloc error")                                                           \
-  _ (COMPLETION_TOO_LONG, "completion longer than buffer")
+  _ (COMPLETION_TOO_LONG, "completion longer than buffer")                                         \
+  _ (COMPLETION_WITHOUT_STRIDE, "completion without stride")
 
 typedef enum
 {
@@ -802,19 +803,25 @@ done:
   return n_rx_packets;
 }
 
+/* Determine if slow path is needed, and whether any completion reports no
+   stride. A completion reporting none owns no ring slot: the loop copies
+   exactly sum (consumed_strides) slots in CQE order, so the slot such a
+   completion would be handed belongs to the next completion's chain. That is
+   reported to the caller, which cannot recover the association. */
 static_always_inline int
-rdma_device_mlx5dv_striding_rq_parse_bc (int n_rx_packets, int *n_rx_segs,
-					 u32 * bc)
+rdma_device_mlx5dv_striding_rq_parse_bc (int n_rx_packets, int *n_rx_segs, u32 *bc,
+					 int *n_without_stride)
 {
-/* Determine if slow path is needed  */
   int filler = 0;
+  int no_stride = 0;
   for (int i = 0; i < n_rx_packets; i++)
     {
-      *n_rx_segs +=
-	(bc[i] & CQE_BC_CONSUMED_STRIDES_MASK) >>
-	CQE_BC_CONSUMED_STRIDES_SHIFT;
+      u32 strides = (bc[i] & CQE_BC_CONSUMED_STRIDES_MASK) >> CQE_BC_CONSUMED_STRIDES_SHIFT;
+      *n_rx_segs += strides;
+      no_stride |= strides == 0;
       filler |= ! !(bc[i] & CQE_BC_FILLER_MASK);
     }
+  *n_without_stride = no_stride;
   return n_rx_packets != *n_rx_segs || filler;
 }
 
@@ -1137,6 +1144,7 @@ rdma_device_mlx5dv_striding_rq_input (vlib_main_t *vm, vlib_node_runtime_t *node
       vlib_buffer_t **pkt;
       uword n_segs_remaining = 0;	/*Remaining strides in current buffer */
       u32 n_bytes_remaining = 0;	/*Remaining bytes in current buffer */
+      int corrupt_chain = 0;		/*Byte count cannot be laid out over the strides */
       u32 *next_in_frame = to_next;
       u32 *next_to_free = ptd->to_free_buffers;
       bt->current_length = rxq->buf_sz;
@@ -1158,22 +1166,52 @@ rdma_device_mlx5dv_striding_rq_input (vlib_main_t *vm, vlib_node_runtime_t *node
 	      if (!n_segs_remaining)	/* No pending chain */
 		{
 		  n_segs_remaining =
-		    (bc[0] & CQE_BC_CONSUMED_STRIDES_MASK) >>
-		    CQE_BC_CONSUMED_STRIDES_SHIFT;
+		    (bc[0] & CQE_BC_CONSUMED_STRIDES_MASK) >> CQE_BC_CONSUMED_STRIDES_SHIFT;
 		  pkt_head = pkt[0];
 		  pkt_head_idx = ptd->current_segs[pkt - bufs];
 		  n_bytes_remaining = bc[0] & CQE_BC_BYTE_COUNT_MASK;
-		  pkt_head->total_length_not_including_first_buffer =
-		    n_segs_remaining >
-		    1 ? n_bytes_remaining - pkt[0]->current_length : 0;
+		  /* The caller rejects a batch in which any completion reports no
+		     stride, so n_segs_remaining is at least one here and this chain
+		     owns exactly that many slots. Bound the byte count by the
+		     capacity of the chain: a larger count cannot be laid out over
+		     it, and the whole chain is dropped as the sibling RX paths drop
+		     a completion that does not fit. The product is taken in u64
+		     because uword is 32 bits on some targets. */
+		  corrupt_chain = (u64) n_bytes_remaining > (u64) n_segs_remaining * rxq->buf_sz;
+		  if (PREDICT_FALSE (corrupt_chain))
+		    vlib_error_count (vm, node->node_index, RDMA_INPUT_ERROR_COMPLETION_TOO_LONG,
+				      1);
+		  else
+		    /* A byte count below one stride cannot fill this one, and
+		       subtracting it whole wraps the total. Bounding the subtrahend
+		       by what the stride holds leaves every count of a stride or more
+		       unchanged, since current_length is rxq->buf_sz here. */
+		    pkt_head->total_length_not_including_first_buffer =
+		      n_segs_remaining > 1 ?
+			n_bytes_remaining - clib_min (n_bytes_remaining, pkt[0]->current_length) :
+			0;
 		}
-	      else		/* Perform chaining if it's a continuation buffer */
+	      else if (!corrupt_chain) /* Chaining a continuation buffer */
 		{
 		  pkt_prev->next_buffer = ptd->current_segs[pkt - bufs];
 		  pkt_prev->flags |= VLIB_BUFFER_NEXT_PRESENT;
 		  pkt[0]->flags &= ~VLIB_BUFFER_TOTAL_LENGTH_VALID;
 		}
-	      if (n_segs_remaining == 1)	/* Last buffer of the chain */
+	      if (PREDICT_FALSE (corrupt_chain))
+		{
+		  /* Free this stride of the rejected chain. The strides are returned
+		     to the pool one index at a time rather than through
+		     to_free_buffers, whose VLIB_FRAME_SIZE slots cannot hold a chain
+		     longer than the frame. */
+		  vlib_buffer_free_no_next (vm, ptd->current_segs + (pkt - bufs), 1);
+		  if (n_segs_remaining == 1)
+		    {
+		      (*n_rx_packets)--;
+		      corrupt_chain = 0;
+		      bc++;
+		    }
+		}
+	      else if (n_segs_remaining == 1) /* Last buffer of the chain */
 		{
 		  pkt[0]->current_length = n_bytes_remaining;
 		  if (bc[0] & CQE_BC_FILLER_MASK)
@@ -1194,7 +1232,10 @@ rdma_device_mlx5dv_striding_rq_input (vlib_main_t *vm, vlib_node_runtime_t *node
 		}
 	      else
 		{
-		  n_bytes_remaining -= pkt[0]->current_length;
+		  /* Same bound per stride: a count already short of the strides
+		     before this one saturates at zero instead of wrapping, so the last
+		     current_length stays within one stride. */
+		  n_bytes_remaining -= clib_min (n_bytes_remaining, pkt[0]->current_length);
 		  pkt_prev = pkt[0];
 		}
 	      n_segs_remaining--;
@@ -1272,11 +1313,32 @@ rdma_device_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
       if (is_striding)
 	{
 	  int n_rx_segs = 0;
-	  slow_path_needed =
-	    rdma_device_mlx5dv_striding_rq_parse_bc (n_rx_packets,
-						     &n_rx_segs, bc);
-	  n_rx_bytes = rdma_device_mlx5dv_striding_rq_input (
-	    vm, node, ptd, rxq, &bt, to_next, n_rx_segs, &n_rx_packets, bc, slow_path_needed);
+	  int n_without_stride = 0;
+	  slow_path_needed = rdma_device_mlx5dv_striding_rq_parse_bc (n_rx_packets, &n_rx_segs, bc,
+								      &n_without_stride);
+	  /* A completion reporting no stride owns no ring slot, because
+	     n_rx_segs is the sum of the per-CQE stride counts and the loop
+	     copies exactly that many slots in CQE order. The slot it would be
+	     handed belongs to the next completion's chain, so nothing in the
+	     batch can be attributed to a chain any more. Abandon the batch
+	     rather than publish a frame that mixes chains, and leave
+	     n_rx_packets at the number of vectors written, which is none, so
+	     the frame the caller publishes stays consistent. The stride counts
+	     are not trusted to bound the slots either: with one of them corrupt
+	     the real extent of the batch is unknown, so no slot is freed and no
+	     head is advanced. Put the device in the error state the
+	     unknown-opcode path uses, which stops the queue from being polled
+	     again; the rings are discarded when it is reinitialised. */
+	  if (PREDICT_FALSE (n_without_stride))
+	    {
+	      vlib_error_count (vm, node->node_index, RDMA_INPUT_ERROR_COMPLETION_WITHOUT_STRIDE,
+				1);
+	      clib_atomic_fetch_or (&rd->flags, RDMA_DEVICE_F_ERROR);
+	      n_rx_packets = 0;
+	    }
+	  else
+	    n_rx_bytes = rdma_device_mlx5dv_striding_rq_input (
+	      vm, node, ptd, rxq, &bt, to_next, n_rx_segs, &n_rx_packets, bc, slow_path_needed);
 	}
       else
 	{
