@@ -84,14 +84,30 @@ replicate_alloc_i (void)
 
     dpo_pool_barrier_sync (vm, replicate_pool, did_barrier_sync);
     pool_get_aligned(replicate_pool, rep, CLIB_CACHE_LINE_BYTES);
-    dpo_pool_barrier_release (vm, did_barrier_sync);
 
     clib_memset(rep, 0, sizeof(*rep));
 
-    vlib_validate_combined_counter(&(replicate_main.repm_counters),
-                                   replicate_get_index(rep));
-    vlib_zero_combined_counter(&(replicate_main.repm_counters),
-                               replicate_get_index(rep));
+    /*
+     * replicate_inline increments repm_counters per packet without a lock, so
+     * a growth of that vector needs the same barrier the pool growth takes.
+     * Probe first: only a real growth stops the workers.
+     */
+    if (did_barrier_sync == 0)
+      {
+	did_barrier_sync = vlib_validate_combined_counter_will_expand (
+	  &(replicate_main.repm_counters), replicate_get_index (rep));
+	if (did_barrier_sync)
+	  {
+	    vm = vlib_get_main ();
+	    ASSERT (vm->thread_index == 0);
+	    vlib_worker_thread_barrier_sync (vm);
+	  }
+      }
+
+    vlib_validate_combined_counter (&(replicate_main.repm_counters), replicate_get_index (rep));
+    vlib_zero_combined_counter (&(replicate_main.repm_counters), replicate_get_index (rep));
+
+    dpo_pool_barrier_release (vm, did_barrier_sync);
 
     return (rep);
 }
