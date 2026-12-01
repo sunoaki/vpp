@@ -85,15 +85,20 @@ mbedtls_ctx_free (tls_ctx_t * ctx)
 {
   mbedtls_ctx_t *mc = (mbedtls_ctx_t *) ctx;
 
-  if (mc->ssl.state == MBEDTLS_SSL_HANDSHAKE_OVER &&
-      !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
-    mbedtls_ssl_close_notify (&mc->ssl);
-  mbedtls_x509_crt_free (&mc->srvcert);
-  mbedtls_pk_free (&mc->pkey);
-  mbedtls_ssl_free (&mc->ssl);
-  mbedtls_ssl_config_free (&mc->conf);
+  /* A migrated context was copied into the context that owns the handshake
+   * state, and both refer to the same hostname vector, so only the pool
+   * entry is released here. */
+  if (!(ctx->flags & TLS_CONN_F_MIGRATED))
+    {
+      if (mc->ssl.state == MBEDTLS_SSL_HANDSHAKE_OVER && !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
+	mbedtls_ssl_close_notify (&mc->ssl);
+      mbedtls_x509_crt_free (&mc->srvcert);
+      mbedtls_pk_free (&mc->pkey);
+      mbedtls_ssl_free (&mc->ssl);
+      mbedtls_ssl_config_free (&mc->conf);
+      vec_free (ctx->srv_hostname);
+    }
 
-  vec_free (ctx->srv_hostname);
   pool_put_index (mbedtls_main.ctx_pool[ctx->c_thread_index],
 		  mc->mbedtls_ctx_index);
 }
