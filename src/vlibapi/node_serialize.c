@@ -242,7 +242,7 @@ vlib_node_unserialize (u8 * vector)
   vlib_node_t *node;
   vlib_node_t **nodes;
   vlib_node_t ***nodes_by_thread = 0;
-  u64 i = 0, j = 0, k = 0;
+  u64 i = (u64) ~0, j = 0, k = 0;
   u64 l, v, c, d;
   u64 state_code;
   int stats_present;
@@ -264,9 +264,18 @@ vlib_node_unserialize (u8 * vector)
    * Subtracting one from a zero count would wrap to ~0 and size the
    * vector for 2^32 pointers (tens of GB), so return nothing instead,
    * as vlib_node_get_nodes does on the serializing side.
+   *
+   * An empty graph is a legitimate encoding and is one byte long, so the
+   * count was read from the buffer itself. A shorter stream had to be
+   * padded from the overflow buffer to read the count at all, which left
+   * that buffer allocated; send it through the cleanup below.
    */
   if (nstat_vms == 0)
-    return nodes_by_thread;
+    {
+      if (!unserialize_overran (sm))
+	return nodes_by_thread;
+      goto inconsistent;
+    }
 
   /*
    * Every thread needs at least one byte for its node count, so a count
@@ -277,12 +286,7 @@ vlib_node_unserialize (u8 * vector)
    */
   n_bytes = unserialize_bytes_left (sm);
   if (nstat_vms > n_bytes)
-    {
-      clib_warning ("node graph thread count %llu exceeds %llu remaining "
-		    "bytes, ignoring the graph",
-		    (unsigned long long) nstat_vms, (unsigned long long) n_bytes);
-      return nodes_by_thread;
-    }
+    goto inconsistent;
 
   vec_validate (nodes_by_thread, nstat_vms - 1);
   vec_set_len (nodes_by_thread, 0);
@@ -386,9 +390,17 @@ vlib_node_unserialize (u8 * vector)
   return nodes_by_thread;
 
 inconsistent:
-  clib_warning ("node graph stream is inconsistent at thread %llu node %llu, "
-		"ignoring the graph",
-		(unsigned long long) i, (unsigned long long) j);
+  /*
+   * i is ~0 until the thread loop starts, so a failure before the first
+   * thread is reported without naming a position that was never reached.
+   */
+  if (i == (u64) ~0)
+    clib_warning ("node graph stream is too short to decode, ignoring the "
+		  "graph");
+  else
+    clib_warning ("node graph stream is inconsistent at thread %llu node %llu, "
+		  "ignoring the graph",
+		  (unsigned long long) i, (unsigned long long) j);
   free_nodes_by_thread (nodes_by_thread);
   vec_free (sm->stream.overflow_buffer);
   return 0;
