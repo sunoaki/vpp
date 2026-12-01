@@ -158,11 +158,12 @@ format_igmp_report_v3 (u8 * s, va_list * args)
 u8 *
 format_igmp_query_v3 (u8 * s, va_list * args)
 {
-  igmp_membership_query_v3_t *igmp =
-    va_arg (*args, igmp_membership_query_v3_t *);
+  igmp_membership_query_v3_t *igmp = va_arg (*args, igmp_membership_query_v3_t *);
   u32 max_header_bytes = va_arg (*args, u32);
+  u32 n_src_addresses;
   u32 indent;
-  int i;
+  u32 i;
+  u8 truncated = 0;
 
   if (max_header_bytes < sizeof (igmp[0]))
     return format (s, "IGMP query truncated");
@@ -173,24 +174,41 @@ format_igmp_query_v3 (u8 * s, va_list * args)
   ip4_address_t tmp;
   tmp.as_u32 = 0;
 
-  if ((!ip4_address_compare (&igmp->group_address, &tmp))
-      && (igmp->n_src_addresses == 0))
+  n_src_addresses = clib_net_to_host_u16 (igmp->n_src_addresses);
+
+  if ((!ip4_address_compare (&igmp->group_address, &tmp)) && (n_src_addresses == 0))
     s = format (s, "%UGeneral Query", format_white_space, indent);
-  else if (igmp->n_src_addresses == 0)
-    s = format (s, "%UGroup-Specific Query: %U", format_white_space, indent,
-		format_ip4_address, &igmp->group_address);
+  else if (n_src_addresses == 0)
+    s = format (s, "%UGroup-Specific Query: %U", format_white_space, indent, format_ip4_address,
+		&igmp->group_address);
   else
     {
-      s =
-	format (s, "%UGroup-and-Source-Specific Query: %U",
-		format_white_space, indent, format_ip4_address,
-		&igmp->group_address);
+      u32 len = sizeof (igmp[0]);
+
+      s = format (s, "%UGroup-and-Source-Specific Query: %U", format_white_space, indent,
+		  format_ip4_address, &igmp->group_address);
       indent += 2;
-      for (i = 0; i < clib_net_to_host_u16 (igmp->n_src_addresses); i++)
+
+      /*
+       * the source count comes from the packet, so only walk as many addresses
+       * as the bytes handed to this formatter actually hold
+       */
+      for (i = 0; i < n_src_addresses; i++)
 	{
-	  s = format (s, "\n%U%U", format_white_space, indent,
-		      format_ip4_address, &igmp->src_addresses[i]);
+	  if (max_header_bytes - len < sizeof (ip4_address_t))
+	    {
+	      truncated = 1;
+	      break;
+	    }
+
+	  s = format (s, "\n%U%U", format_white_space, indent, format_ip4_address,
+		      &igmp->src_addresses[i]);
+	  len += sizeof (ip4_address_t);
 	}
+
+      if (truncated)
+	s = format (s, "\n%Uigmp query truncated after %u of %u source addresses",
+		    format_white_space, indent, i, n_src_addresses);
     }
   return s;
 }
