@@ -20,6 +20,14 @@
 #define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA 16384
 #define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA_UNPRIV 8192
 
+/* A transport may reserve TRANSPORT_MAX_HDRS_LEN (140) bytes of the data area
+ * for protocol headers before it peeks payload into the buffer. A data area of
+ * that size or smaller leaves no payload room, and the unsigned subtraction
+ * that sizes the peek wraps. The budget is defined in
+ * <vnet/session/transport_types.h>, which vlib does not include; keep the two
+ * values in sync. */
+#define VLIB_BUFFER_MIN_DATA_SIZE 141 /* +1 over the header budget */
+
 #ifdef CLIB_HAVE_VEC128
 /* Assumptions by vlib_buffer_free_inline: */
 STATIC_ASSERT_FITS_IN (vlib_buffer_t, flags, 16);
@@ -1042,9 +1050,17 @@ vlib_buffers_configure (vlib_main_t * vm, unformat_input_t * input)
       else if (unformat (input, "page-size %U", unformat_log2_page_size,
 			 &bm->log2_page_size))
 	;
-      else if (unformat (input, "default data-size %u",
-			 &bm->default_data_size))
-	;
+      else if (unformat (input, "default data-size %u", &bm->default_data_size))
+	{
+	  if (bm->default_data_size < VLIB_BUFFER_MIN_DATA_SIZE)
+	    return clib_error_return (0,
+				      "default data-size %u is below the %d "
+				      "byte minimum: a transport reserves "
+				      "TRANSPORT_MAX_HDRS_LEN of the data area "
+				      "for headers (see vnet/session/"
+				      "transport_types.h)",
+				      bm->default_data_size, VLIB_BUFFER_MIN_DATA_SIZE);
+	}
       else if (unformat (input, "layout natural"))
 	bm->layout = VLIB_BUFFER_LAYOUT_NATURAL;
       else if (unformat (input, "layout packed"))
