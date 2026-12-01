@@ -14,3 +14,4 @@
  */
 vxlan_gpe_error (DECAPSULATED, "good packets decapsulated")
 vxlan_gpe_error (NO_SUCH_TUNNEL, "no such tunnel packets")
+vxlan_gpe_error (BAD_LENGTH, "packets with invalid vxlan-gpe header length")

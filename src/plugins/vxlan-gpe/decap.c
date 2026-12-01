@@ -84,6 +84,21 @@ static const vxlan_gpe_decap_info_t decap_not_found = {
   .error = VXLAN_GPE_ERROR_NO_SUCH_TUNNEL
 };
 
+static const vxlan_gpe_decap_info_t decap_bad_length = { .tunnel_index = ~0,
+							 .next_index = VXLAN_GPE_INPUT_NEXT_DROP,
+							 .error = VXLAN_GPE_ERROR_BAD_LENGTH };
+
+/* udp-local hands over current_data at the vxlan-gpe header after proving room
+   for its own header only. The rewind below restores the ip and udp headers,
+   which is less than the composite header popped here, so the whole advance
+   length has to be measured. Returns 1 when this buffer carries required_len,
+   which is what both the field reads and the advance require. */
+static_always_inline u8
+vxlan_gpe_input_header_valid (vlib_main_t *vm, vlib_buffer_t *b, uword required_len)
+{
+  return b->current_length >= required_len && vlib_buffer_length_in_chain (vm, b) >= required_len;
+}
+
 always_inline vxlan_gpe_decap_info_t
 vxlan4_gpe_find_tunnel (vxlan_gpe_main_t *nngm,
 			vxlan4_gpe_tunnel_cache_t *cache,
@@ -232,6 +247,7 @@ vxlan_gpe_input (vlib_main_t * vm,
 	  vxlan_gpe_tunnel_t *t0, *t1;
 	  u32 error0, error1;
 	  u32 sw_if_index0, sw_if_index1, len0, len1;
+	  u8 vxlan_gpe_valid0, vxlan_gpe_valid1;
 
 	  /* Prefetch next iteration. */
 	  {
@@ -272,12 +288,19 @@ vxlan_gpe_input (vlib_main_t * vm,
 	      iuvn4_0 = vlib_buffer_get_current (b0);
 	      iuvn4_1 = vlib_buffer_get_current (b1);
 
-	      /* pop (ip, udp, vxlan) */
-	      vlib_buffer_advance (b0, sizeof (*iuvn4_0));
-	      vlib_buffer_advance (b1, sizeof (*iuvn4_1));
+	      /* pop (ip, udp, vxlan), after proving the buffer carries the
+		 vxlan-gpe header */
+	      vxlan_gpe_valid0 = vxlan_gpe_input_header_valid (vm, b0, sizeof (*iuvn4_0));
+	      vxlan_gpe_valid1 = vxlan_gpe_input_header_valid (vm, b1, sizeof (*iuvn4_1));
+	      if (PREDICT_TRUE (vxlan_gpe_valid0))
+		vlib_buffer_advance (b0, sizeof (*iuvn4_0));
+	      if (PREDICT_TRUE (vxlan_gpe_valid1))
+		vlib_buffer_advance (b1, sizeof (*iuvn4_1));
 
-	      di0 = vxlan4_gpe_find_tunnel (nngm, &last4, iuvn4_0);
-	      di1 = vxlan4_gpe_find_tunnel (nngm, &last4, iuvn4_1);
+	      di0 = vxlan_gpe_valid0 ? vxlan4_gpe_find_tunnel (nngm, &last4, iuvn4_0) :
+				       decap_bad_length;
+	      di1 = vxlan_gpe_valid1 ? vxlan4_gpe_find_tunnel (nngm, &last4, iuvn4_1) :
+				       decap_bad_length;
 	    }
 	  else
 	    {
@@ -292,12 +315,19 @@ vxlan_gpe_input (vlib_main_t * vm,
 	      iuvn6_0 = vlib_buffer_get_current (b0);
 	      iuvn6_1 = vlib_buffer_get_current (b1);
 
-	      /* pop (ip, udp, vxlan) */
-	      vlib_buffer_advance (b0, sizeof (*iuvn6_0));
-	      vlib_buffer_advance (b1, sizeof (*iuvn6_1));
+	      /* pop (ip, udp, vxlan), after proving the buffer carries the
+		 vxlan-gpe header */
+	      vxlan_gpe_valid0 = vxlan_gpe_input_header_valid (vm, b0, sizeof (*iuvn6_0));
+	      vxlan_gpe_valid1 = vxlan_gpe_input_header_valid (vm, b1, sizeof (*iuvn6_1));
+	      if (PREDICT_TRUE (vxlan_gpe_valid0))
+		vlib_buffer_advance (b0, sizeof (*iuvn6_0));
+	      if (PREDICT_TRUE (vxlan_gpe_valid1))
+		vlib_buffer_advance (b1, sizeof (*iuvn6_1));
 
-	      di0 = vxlan6_gpe_find_tunnel (nngm, &last6, iuvn6_0);
-	      di1 = vxlan6_gpe_find_tunnel (nngm, &last6, iuvn6_1);
+	      di0 = vxlan_gpe_valid0 ? vxlan6_gpe_find_tunnel (nngm, &last6, iuvn6_0) :
+				       decap_bad_length;
+	      di1 = vxlan_gpe_valid1 ? vxlan6_gpe_find_tunnel (nngm, &last6, iuvn6_1) :
+				       decap_bad_length;
 	    }
 
 	  /* Process packet 0 */
@@ -429,6 +459,7 @@ vxlan_gpe_input (vlib_main_t * vm,
 	  vxlan_gpe_tunnel_t *t0;
 	  u32 error0;
 	  u32 sw_if_index0, len0;
+	  u8 vxlan_gpe_valid0;
 
 	  bi0 = from[0];
 	  to_next[0] = bi0;
@@ -448,10 +479,14 @@ vxlan_gpe_input (vlib_main_t * vm,
 
 	      iuvn4_0 = vlib_buffer_get_current (b0);
 
-	      /* pop (ip, udp, vxlan) */
-	      vlib_buffer_advance (b0, sizeof (*iuvn4_0));
+	      /* pop (ip, udp, vxlan), after proving the buffer carries the
+		 vxlan-gpe header */
+	      vxlan_gpe_valid0 = vxlan_gpe_input_header_valid (vm, b0, sizeof (*iuvn4_0));
+	      if (PREDICT_TRUE (vxlan_gpe_valid0))
+		vlib_buffer_advance (b0, sizeof (*iuvn4_0));
 
-	      di0 = vxlan4_gpe_find_tunnel (nngm, &last4, iuvn4_0);
+	      di0 = vxlan_gpe_valid0 ? vxlan4_gpe_find_tunnel (nngm, &last4, iuvn4_0) :
+				       decap_bad_length;
 	    }
 	  else
 	    {
@@ -462,11 +497,15 @@ vxlan_gpe_input (vlib_main_t * vm,
 
 	      iuvn6_0 = vlib_buffer_get_current (b0);
 
-	      /* pop (ip, udp, vxlan) */
-	      vlib_buffer_advance (b0, sizeof (*iuvn6_0));
+	      /* pop (ip, udp, vxlan), after proving the buffer carries the
+		 vxlan-gpe header */
+	      vxlan_gpe_valid0 = vxlan_gpe_input_header_valid (vm, b0, sizeof (*iuvn6_0));
+	      if (PREDICT_TRUE (vxlan_gpe_valid0))
+		vlib_buffer_advance (b0, sizeof (*iuvn6_0));
 
-	      di0 = vxlan6_gpe_find_tunnel (nngm, &last6, iuvn6_0);
-		}
+	      di0 = vxlan_gpe_valid0 ? vxlan6_gpe_find_tunnel (nngm, &last6, iuvn6_0) :
+				       decap_bad_length;
+	    }
 
 	  next0 = di0.next_index;
 	  error0 = di0.error;
