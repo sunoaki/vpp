@@ -75,6 +75,13 @@ lisp_gpe_sub_interface_get_i (index_t l3si)
   return (pool_elt_at_index (lisp_gpe_sub_interface_pool, l3si));
 }
 
+/*
+ * The per-interface unicast FIB slot is owned by fib_table_bind: it pairs
+ * each write with the FIB_SOURCE_INTERFACE lock on the table it stores, and
+ * releases that lock when it overwrites the slot. Writing the slot here
+ * under FIB_SOURCE_LISP alone would leave a table locked in it that the
+ * next bind unlocks under FIB_SOURCE_INTERFACE.
+ */
 static void
 lisp_gpe_sub_interface_set_table (u32 sw_if_index, u32 table_id)
 {
@@ -84,26 +91,42 @@ lisp_gpe_sub_interface_set_table (u32 sw_if_index, u32 table_id)
 						 FIB_SOURCE_LISP);
   ASSERT (FIB_NODE_INDEX_INVALID != fib_index);
 
-  ip4_main.fib_index_by_sw_if_index[sw_if_index] = fib_index;
+  /*
+   * This runs once per adjacency, but unset releases one FIB_SOURCE_INTERFACE
+   * lock. Re-binding a slot that already names the table would take a second,
+   * so leave it alone and let the single unset release it.
+   */
+  if (fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4, sw_if_index) != fib_index)
+    fib_table_bind (FIB_PROTOCOL_IP4, sw_if_index, fib_index);
 
   fib_index = fib_table_find_or_create_and_lock (FIB_PROTOCOL_IP6, table_id,
 						 FIB_SOURCE_LISP);
   ASSERT (FIB_NODE_INDEX_INVALID != fib_index);
 
-  ip6_main.fib_index_by_sw_if_index[sw_if_index] = fib_index;
+  if (fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP6, sw_if_index) != fib_index)
+    fib_table_bind (FIB_PROTOCOL_IP6, sw_if_index, fib_index);
 }
 
 static void
 lisp_gpe_sub_interface_unset_table (u32 sw_if_index, u32 table_id)
 {
-  fib_table_unlock (ip4_main.fib_index_by_sw_if_index[sw_if_index],
-		    FIB_PROTOCOL_IP4, FIB_SOURCE_LISP);
-  ip4_main.fib_index_by_sw_if_index[sw_if_index] = 0;
+  fib_node_index_t fib_index;
+
+  /*
+   * Unbind through fib_table_bind so the FIB_SOURCE_INTERFACE lock it took
+   * on this slot leaves with the binding. The FIB_SOURCE_LISP lock is
+   * released on the table the sub-interface was bound to, looked up by its
+   * table id: a bind from elsewhere may have replaced the slot's value, and
+   * a slot read would then release a table LISP never locked.
+   */
+  fib_table_bind (FIB_PROTOCOL_IP4, sw_if_index, 0);
+  fib_index = fib_table_find (FIB_PROTOCOL_IP4, table_id);
+  fib_table_unlock (fib_index, FIB_PROTOCOL_IP4, FIB_SOURCE_LISP);
   ip4_sw_interface_enable_disable (sw_if_index, 0);
 
-  fib_table_unlock (ip6_main.fib_index_by_sw_if_index[sw_if_index],
-		    FIB_PROTOCOL_IP6, FIB_SOURCE_LISP);
-  ip6_main.fib_index_by_sw_if_index[sw_if_index] = 0;
+  fib_table_bind (FIB_PROTOCOL_IP6, sw_if_index, 0);
+  fib_index = fib_table_find (FIB_PROTOCOL_IP6, table_id);
+  fib_table_unlock (fib_index, FIB_PROTOCOL_IP6, FIB_SOURCE_LISP);
   ip6_sw_interface_enable_disable (sw_if_index, 0);
 }
 
