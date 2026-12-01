@@ -244,6 +244,7 @@ dpdk_process_flow_offload (dpdk_device_t * xd, dpdk_per_thread_data_t * ptd,
   uword n;
   dpdk_flow_lookup_entry_t *fle;
   vlib_buffer_t *b0;
+  u32 mark;
 
   /* TODO prefetch and quad-loop */
   for (n = 0; n < n_rx_packets; n++)
@@ -251,8 +252,21 @@ dpdk_process_flow_offload (dpdk_device_t * xd, dpdk_per_thread_data_t * ptd,
       if ((ptd->flags[n] & RTE_MBUF_F_RX_FDIR_ID) == 0)
 	continue;
 
-      fle = pool_elt_at_index (xd->flow_lookup_entries,
-			       ptd->mbufs[n]->hash.fdir.hi);
+      mark = ptd->mbufs[n]->hash.fdir.hi;
+
+      /*
+       * The mark comes from the NIC, but the flow that programmed it can be
+       * gone by the time the packet is handled here. Deleting a flow
+       * neutralizes its lookup entry and parks the index, which only returns
+       * to the pool once the main loop advances, so a live mark can still
+       * name a freed entry. pool_elt_at_index merely ASSERTs that the index
+       * is live, so test it and let the packet continue the way an unmarked
+       * one does. pool_is_free_index also covers indices past the pool end.
+       */
+      if (PREDICT_FALSE (pool_is_free_index (xd->flow_lookup_entries, mark)))
+	continue;
+
+      fle = pool_elt_at_index (xd->flow_lookup_entries, mark);
 
       if (fle->next_index != (u16) ~ 0)
 	ptd->next[n] = fle->next_index;
