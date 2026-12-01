@@ -698,6 +698,22 @@ tcp_init_rcv_mss (tcp_connection_t * tc)
   tc->mss = tcp_cfg.default_mtu - sizeof (tcp_header_t) - ip_hdr_len;
 }
 
+/* Lower bound on the data we push in a segment */
+#define TCP_MIN_SND_MSS 45
+
+/* Longest option set a data segment can carry: timestamp, the alignment bytes
+ * that follow it and the maximum number of SACK blocks, as built by
+ * tcp_make_established_options() for every state past the handshake. */
+#define TCP_ESTABLISHED_OPTS_LEN_MAX                                                               \
+  (TCP_OPTION_LEN_TIMESTAMP + 2 + TCP_OPTS_MAX_SACK_BLOCKS * TCP_OPTION_LEN_SACK_BLOCK)
+
+STATIC_ASSERT (TCP_ESTABLISHED_OPTS_LEN_MAX % TCP_OPTS_ALIGN == 0,
+	       "longest established options must need no padding");
+
+/* Smallest mss that still leaves TCP_MIN_SND_MSS once the longest established
+ * option set is subtracted, that is 45 + 36 = 81. */
+#define TCP_MIN_MSS (TCP_MIN_SND_MSS + TCP_ESTABLISHED_OPTS_LEN_MAX)
+
 /**
  * Initialize max segment size we're able to send.
  *
@@ -710,8 +726,6 @@ static void
 tcp_init_mss (tcp_connection_t * tc)
 {
   u16 default_min_mss = 536;
-  /* Lower bound on the data we push in a segment */
-  u16 min_snd_mss = 45;
   u16 opts_len = 0;
   u16 mss;
 
@@ -725,7 +739,7 @@ tcp_init_mss (tcp_connection_t * tc)
   /* TODO consider PMTU discovery */
   mss = clib_min (tc->rcv_opts.mss, tc->mss);
 
-  if (mss < min_snd_mss + opts_len)
+  if (mss < TCP_MIN_SND_MSS + opts_len)
     {
       /* Assume that at least the min default mss works */
       tc->rcv_opts.mss = default_min_mss;
@@ -733,7 +747,7 @@ tcp_init_mss (tcp_connection_t * tc)
     }
 
   tc->snd_mss = mss - opts_len;
-  ASSERT (tc->snd_mss >= min_snd_mss);
+  ASSERT (tc->snd_mss >= TCP_MIN_SND_MSS);
 }
 
 /**
@@ -1024,6 +1038,17 @@ tcp_set_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
       tc->next_node_opaque = attr->next_output_node >> 32;
       break;
     case TRANSPORT_ENDPT_ATTR_MSS:
+      /* snd_mss is clamped to mss here and recomputed on every burst as
+       * min(mss, rcv_opts.mss) - snd_opts_len, where the established option
+       * set is at most TCP_ESTABLISHED_OPTS_LEN_MAX bytes. A smaller mss
+       * leaves snd_mss at zero or wraps it, and snd_mss divides in the
+       * session tx path. Refuse the value and leave the connection as it
+       * is, so a rejected attribute applies nothing. */
+      if (attr->mss < TCP_MIN_MSS)
+	{
+	  rv = -1;
+	  break;
+	}
       tc->mss = attr->mss;
       tc->snd_mss = clib_min (tc->snd_mss, tc->mss);
       break;
