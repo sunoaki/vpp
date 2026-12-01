@@ -13,6 +13,10 @@
 
 static prom_main_t prom_main;
 
+/* Give up after this many failed stat segment reads instead of retrying
+   forever against a segment whose update never completes. */
+#define PROM_STAT_MAX_ATTEMPTS 5
+
 static u8 *
 make_stat_name (char *name)
 {
@@ -120,21 +124,31 @@ dump_name_vector (stat_segment_data_t *res, u8 *s, u8 used_only)
   return s;
 }
 
-static u8 *
-scrape_stats_segment (u8 *s, u8 **patterns, u8 used_only)
+/* Returns 0 on a successful scrape, -1 when the segment could not be read.
+   The body is written through *out; an empty successful body legitimately
+   leaves *out NULL, so the pointer value is never the status. */
+static int
+scrape_stats_segment (u8 **out, u8 *s, u8 **patterns, u8 used_only)
 {
   stat_segment_data_t *res;
   static u32 *stats = 0;
+  u32 attempts = 0;
   int i;
 
+  vec_reset_length (s);
   stats = stat_segment_ls (patterns);
 
 retry:
   res = stat_segment_dump (stats);
   if (res == 0)
-    { /* Memory layout has changed */
-      if (stats)
-	vec_free (stats);
+    { /* Memory layout has changed or the segment access timed out */
+      if (++attempts >= PROM_STAT_MAX_ATTEMPTS)
+	{
+	  clib_warning ("stat segment dump failed after %u attempts", attempts);
+	  vec_free (stats);
+	  return -1;
+	}
+      vec_free (stats);
       stats = stat_segment_ls (patterns);
       goto retry;
     }
@@ -173,8 +187,19 @@ retry:
   stat_segment_data_free (res);
   vec_free (stats);
 
-  return s;
+  *out = s;
+  return 0;
 }
+
+/* Set when the last generation failed and pm->stats still holds the previous
+ * good scrape; the pending responses report HTTP 500 instead of the stale body
+ * as a success. */
+static volatile u8 prom_scrape_failed;
+
+/* Spare work buffer. Bodies alternate between pm->stats and this one so a
+ * failed generation never frees a buffer a session thread may still be
+ * duplicating, and the previous good body stays intact. */
+static u8 *prom_stats_spare;
 
 static void
 send_data_to_hss (hss_session_handle_t sh)
@@ -186,7 +211,7 @@ send_data_to_hss (hss_session_handle_t sh)
   args.data = vec_dup (pm->stats);
   args.data_len = vec_len (pm->stats);
   args.ct = HTTP_CONTENT_TEXT_PLAIN;
-  args.sc = HTTP_STATUS_OK;
+  args.sc = prom_scrape_failed ? HTTP_STATUS_INTERNAL_ERROR : HTTP_STATUS_OK;
   args.free_vec_data = 1;
 
   pm->send_data (&args);
@@ -220,16 +245,29 @@ prom_scraper_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 	  /* timeout, do nothing */
 	  break;
 	case PROM_SCRAPER_EVT_RUN:
-	  vec_reset_length (pm->stats);
-	  pm->stats = scrape_stats_segment (pm->stats, pm->stats_patterns,
-					    pm->used_only);
-	  vec_foreach (sh_as_uword, event_data)
-	    {
-	      sh.as_u64 = (u64) *sh_as_uword;
-	      session_send_rpc_evt_to_thread_force (sh.thread_index, send_data_to_hss_rpc,
-						    uword_to_pointer (sh.as_u64, void *));
-	    }
-	  pm->last_scrape = vlib_time_now (vm);
+	  {
+	    u8 *stats = 0;
+	    if (scrape_stats_segment (&stats, prom_stats_spare, pm->stats_patterns,
+				      pm->used_only) == 0)
+	      {
+		/* Publish the new body, then park the previous one as the next
+		 * work buffer instead of freeing it under a reader. */
+		prom_stats_spare = pm->stats;
+		pm->stats = stats;
+		prom_scrape_failed = 0;
+		pm->last_scrape = vlib_time_now (vm);
+	      }
+	    else
+	      /* Keep the previous body and let the next attempt retry at
+	       * once; the pending responses still report the failure. */
+	      prom_scrape_failed = 1;
+	    vec_foreach (sh_as_uword, event_data)
+	      {
+		sh.as_u64 = (u64) *sh_as_uword;
+		session_send_rpc_evt_to_thread_force (sh.thread_index, send_data_to_hss_rpc,
+						      uword_to_pointer (sh.as_u64, void *));
+	      }
+	  }
 	  break;
 	default:
 	  clib_warning ("unexpected event %u", event_type);

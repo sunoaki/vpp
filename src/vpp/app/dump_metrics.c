@@ -23,6 +23,10 @@
 
 #define MAX_TOKENS 10
 
+/* Give up after this many failed stat segment reads instead of retrying
+   forever against a segment whose update never completes. */
+#define DUMP_METRICS_STAT_MAX_ATTEMPTS 5
+
 static char *
 prom_string (char *s)
 {
@@ -369,19 +373,25 @@ print_metric_v2 (FILE *stream, stat_segment_data_t *res)
     }
 }
 
-void
+int
 dump_metrics (FILE *stream, u8 **patterns, u8 v2, stat_client_main_t *shm)
 {
   stat_segment_data_t *res;
+  u32 attempts = 0;
   int i;
   static u32 *stats = 0;
 
 retry:
   res = stat_segment_dump_r (stats, shm);
   if (res == 0)
-    { /* Memory layout has changed */
-      if (stats)
-	vec_free (stats);
+    { /* Memory layout has changed or the segment access timed out */
+      if (++attempts >= DUMP_METRICS_STAT_MAX_ATTEMPTS)
+	{
+	  fformat (stderr, "stat segment dump failed after %u attempts\n", attempts);
+	  vec_free (stats);
+	  return -1;
+	}
+      vec_free (stats);
       stats = stat_segment_ls_r (patterns, shm);
       goto retry;
     }
@@ -394,4 +404,5 @@ retry:
 	print_metric_v1 (stream, &res[i]);
     }
   stat_segment_data_free (res);
+  return 0;
 }

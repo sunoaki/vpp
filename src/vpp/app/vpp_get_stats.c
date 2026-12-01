@@ -18,6 +18,10 @@ bool f_no_zeros = false;
 f64 o_interval = 1;
 uint o_only_index = ~0;
 
+/* Give up after this many consecutive failed stat segment reads instead of
+   retrying forever against a segment whose update never completes. */
+#define VPP_GET_STATS_STAT_MAX_ATTEMPTS 5
+
 static void
 dump_stats_result (stat_segment_data_t *res)
 {
@@ -368,18 +372,30 @@ reconnect:
       break;
 
     case STAT_CLIENT_CMD_TIGHTPOLL:
-      while (1)
-	{
-	  res = stat_segment_dump (dir);
-	  if (res == 0)
-	    {
-	      /* Refresh */
-	      vec_free (dir);
-	      dir = stat_segment_ls (patterns);
-	      continue;
-	    }
-	  stat_segment_data_free (res);
-	}
+      {
+	u32 attempts = 0;
+	while (1)
+	  {
+	    res = stat_segment_dump (dir);
+	    if (res == 0)
+	      {
+		/* Refresh; a segment that keeps failing is not retried
+		   forever, the directory may never become readable again */
+		if (++attempts >= VPP_GET_STATS_STAT_MAX_ATTEMPTS)
+		  {
+		    fformat (stderr, "stat segment dump failed after %u attempts\n", attempts);
+		    vec_free (dir);
+		    stat_segment_disconnect ();
+		    exit (1);
+		  }
+		vec_free (dir);
+		dir = stat_segment_ls (patterns);
+		continue;
+	      }
+	    attempts = 0;
+	    stat_segment_data_free (res);
+	  }
+      }
       break;
 
     default:
