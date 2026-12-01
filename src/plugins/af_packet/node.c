@@ -365,25 +365,16 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    timedout_blk++;
 	}
 
-      n_required = clib_max (num_pkts, VLIB_FRAME_SIZE);
-      n_free_bufs = vec_len (apm->rx_buffers[thread_index]);
-      if (PREDICT_FALSE (n_free_bufs < n_required))
-	{
-	  vec_validate (apm->rx_buffers[thread_index],
-			n_required + n_free_bufs - 1);
-	  n_free_bufs += vlib_buffer_alloc (
-	    vm, &apm->rx_buffers[thread_index][n_free_bufs], n_required);
-	  vec_set_len (apm->rx_buffers[thread_index], n_free_bufs);
-	}
-
       /*
        * The block header names the frame count and the offset of the first
-       * frame, and each frame header names the offset of the next one. All
-       * three are written by the peer through the kernel. A frame whose
-       * header, virtio-net header, or payload does not fit between its offset
-       * and the end of the block would be read from whatever follows the
-       * block, so such a block is given back to the kernel unread. A count
-       * larger than the block can hold is bounded the same way.
+       * frame, and each frame header names the offset of the next one, all
+       * written by the peer through the kernel. This check runs before
+       * num_pkts sizes anything: an unchecked count either asks the vector to
+       * grow to the size of the number itself, or, with n_free_bufs already
+       * large, wraps n_free_bufs + n_required - 1 and hands vlib_buffer_alloc
+       * a start past the vector with a count bigger than it. A first frame
+       * whose header does not fit in the block, and a count the rest of the
+       * block cannot hold, therefore give the block back to the kernel unread.
        */
       if (PREDICT_FALSE (rx_frame_offset > block_size || block_size - rx_frame_offset < hdr_v3_sz ||
 			 num_pkts > (block_size - rx_frame_offset) / hdr_v3_sz))
@@ -393,6 +384,18 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  bd->hdr.bh1.block_status = TP_STATUS_KERNEL;
 	  rx_queue->next_rx_block = (block + 1) % block_nr;
 	  goto done;
+	}
+
+      n_required = clib_max (num_pkts, VLIB_FRAME_SIZE);
+      n_free_bufs = vec_len (apm->rx_buffers[thread_index]);
+      if (PREDICT_FALSE (n_free_bufs < n_required))
+	{
+	  /* The index is formed at uword width so no magnitude of
+	   * n_required and n_free_bufs can wrap it. */
+	  vec_validate (apm->rx_buffers[thread_index], (uword) n_free_bufs + n_required - 1);
+	  n_free_bufs +=
+	    vlib_buffer_alloc (vm, &apm->rx_buffers[thread_index][n_free_bufs], n_required);
+	  vec_set_len (apm->rx_buffers[thread_index], n_free_bufs);
 	}
 
       while (num_pkts && (n_free_bufs >= min_bufs))
@@ -471,12 +474,14 @@ af_packet_v3_device_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	      /* A zero snaplen means the kernel captured no payload: the copy
 	       * loop below would not run and would leave first_bi0 and
-	       * first_b0 uninitialised. */
+	       * first_b0 uninitialised. A frame already rejected above has been
+	       * counted, so it is not counted again here. */
 	      if (PREDICT_FALSE (frame_bad || data_len == 0))
 		{
-		  vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
-						   VNET_INTERFACE_COUNTER_DROP,
-						 vm->thread_index, sw_if_index, 1);
+		  if (PREDICT_TRUE (!frame_bad))
+		    vlib_increment_simple_counter (vnet_get_main ()->interface_main.sw_if_counters +
+						     VNET_INTERFACE_COUNTER_DROP,
+						   vm->thread_index, sw_if_index, 1);
 		  goto next_packet;
 		}
 
