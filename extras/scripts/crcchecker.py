@@ -113,6 +113,31 @@ def filelist_from_git_grep(filename):
     return filelist
 
 
+def filelist_from_renames(pattern):
+    """Returns the old paths of api files renamed to a path matching
+    pattern. --no-renames lists both sides of a rename, but the pattern
+    filter then drops an old path outside the src tree, and no CRCs are
+    compared across the rename."""
+    git_cmd = "git diff -M --name-status --diff-filter=R HEAD~1.."
+    try:
+        res = check_output(git_cmd, shell=True)
+    except CalledProcessError:
+        return []
+
+    old_paths = []
+    for line in res.decode("ascii").split("\n"):
+        fields = line.split("\t")
+        if len(fields) < 3:
+            continue
+        old_path, new_path = fields[1], fields[2]
+        if not old_path.endswith(".api") or not new_path.endswith(".api"):
+            continue
+        if not re.search(pattern, new_path):
+            continue
+        old_paths.append(old_path)
+    return old_paths
+
+
 def filelist_from_patchset(pattern):
     """Returns list of api files in changeset and the list of api
     files they import."""
@@ -138,6 +163,9 @@ def filelist_from_patchset(pattern):
         filelist.append(line)
         imported_files.extend(filelist_from_git_grep(os.path.basename(line)))
 
+    # A rename into the src tree keeps only its new path in the list above,
+    # so add the old path to compare the CRCs on both sides of the rename
+    filelist.extend(filelist_from_renames(pattern))
     filelist.extend(imported_files)
     return set(filelist)
 
