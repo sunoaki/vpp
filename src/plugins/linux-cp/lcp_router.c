@@ -1763,8 +1763,13 @@ static uint32_t lcp_router_table_k2f (uint32_t k);
 /*
  * Take a record out of the database after giving up everything it holds: the
  * multicast routes' references, the special routes of the table, the table
- * reference, and the FIB and MFIB locks. Nothing else names the table at this
- * point, so the FIB index the record still holds is the table it locked.
+ * reference, and the FIB and MFIB locks. A caller drops a record it found
+ * whose index no longer holds its table, so the index read here is not
+ * necessarily the table the record locked. The FIB lock is given back only
+ * while lcp_router_table_fib_at() still names the record's own table, as
+ * lcp_router_table_free_if_unused() asks it: a table the API deleted is still
+ * the record's, since the record's lock keeps it alive, while an index another
+ * table was made with names a table the record never locked.
  *
  * A recorded multicast route holds one reference of the table, and that is
  * the reference this gives back for it. The record has no reference of its
@@ -1781,7 +1786,8 @@ lcp_router_table_forget (lcp_router_table_t *nlt)
   lcp_router_table_special_routes_del (nlt);
   nlt->nlt_refs -= vec_len (nlt->nlt_mcast_entries);
 
-  fib_table_unlock (nlt->nlt_fib_index, nlt->nlt_proto, nlt->nlt_fib_src);
+  if (NULL != lcp_router_table_fib_at (nlt))
+    fib_table_unlock (nlt->nlt_fib_index, nlt->nlt_proto, nlt->nlt_fib_src);
   if (nlt->nlt_mfib_index != ~0)
     mfib_table_unlock (nlt->nlt_mfib_index, nlt->nlt_proto, MFIB_SOURCE_PLUGIN_LOW);
 
