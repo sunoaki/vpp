@@ -1460,6 +1460,14 @@ quic_quicly_process_one_rx_dgram (quic_ctx_t *ctx, quicly_context_t *quicly_ctx,
   /* quic packets might be coalesced into single udp datagram */
   while (off < data_length)
     {
+      /* a single datagram can hold more coalesced packets than the rx packets vector has room
+       * for, so bound the decode by the vector length and drop the rest of the datagram */
+      if (PREDICT_FALSE (*packets_num >= vec_len (qqm->rx_packets[thread_index])))
+	{
+	  QUIC_DBG (2, "RX datagram truncated, packet vector full: %u", *packets_num);
+	  quic_increment_counter (qqm->qm, QUIC_ERROR_PACKET_DROP, 1);
+	  break;
+	}
       pctx = vec_elt_at_index (qqm->rx_packets[thread_index], *packets_num);
       plen = quicly_decode_packet (quicly_ctx, &pctx->packet, dctx->data, data_length, &off);
       if (plen == SIZE_MAX)
