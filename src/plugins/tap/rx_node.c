@@ -301,11 +301,13 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
       /*
        * e->id names an entry of rxq->buffers, which holds queue_size entries,
        * and only ids below that were ever handed to the peer. An id at or
-       * above it names no buffer this node owns, so the entry is consumed to
-       * keep the walk aligned with the used ring and counted, but no buffer
-       * is looked up or freed for it.
+       * above it names no buffer this node owns, and a slot the chain drain
+       * below cleared named a buffer that was already freed for this ring, so
+       * neither names a buffer to read. The entry is consumed to keep the walk
+       * aligned with the used ring and counted, but no buffer is looked up or
+       * freed for it.
        */
-      if (PREDICT_FALSE (e->id >= rxq->queue_size))
+      if (PREDICT_FALSE (e->id >= rxq->queue_size || ring_buffers[e->id] == ~0))
 	{
 	  vlib_error_count (vm, node->node_index, TAP_RX_ERROR_USED_RING_ENTRY, 1);
 	  vlib_increment_simple_counter (vnet_main.interface_main.sw_if_counters +
@@ -382,11 +384,12 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
 	      /*
 	       * The chain entry id carries the same bound as the head entry:
 	       * the peer can only name buffers this node handed out, so an id
-	       * outside the table is not a buffer to link. Only the entry is
+	       * outside the table, or one whose slot a drain cleared after
+	       * freeing its buffer, is not a buffer to link. Only the entry is
 	       * consumed here; the segments linked so far hang off b0 and the
 	       * drop path below frees them from there.
 	       */
-	      if (PREDICT_FALSE (e->id >= rxq->queue_size))
+	      if (PREDICT_FALSE (e->id >= rxq->queue_size || ring_buffers[e->id] == ~0))
 		{
 		  drop = 1;
 		  drop_error = TAP_RX_ERROR_DESC_CHAIN;
@@ -444,12 +447,33 @@ tap_rx_dequeue (vlib_main_t *vm, vlib_node_runtime_t *node, tap_if_t *tif,
 	  /*
 	   * A bad entry ended the walk above. The peer still published the
 	   * rest of the chain into the used ring, so those entries are
-	   * consumed too and the walk stays aligned with the ring. None of
-	   * them was linked, so the drop path frees only what hangs off b0.
+	   * consumed too and the walk stays aligned with the ring. Each names
+	   * a buffer this node handed out and the walk never linked it, so the
+	   * next refill overwrites the slot and leaks the buffer. Free the
+	   * buffer here instead.
+	   *
+	   * An id at or above the ring size names no buffer. The segments the
+	   * walk did link hang off b0 and the drop path below frees them from
+	   * there, so the tail pb and every linked segment, which carries
+	   * VLIB_BUFFER_NEXT_PRESENT, are left alone. A slot is cleared once
+	   * its buffer is freed, so an id the peer repeats in this tail, or
+	   * publishes again before the refill returns the slot, names no
+	   * buffer the next time it is read.
 	   */
 	  while (chain_left)
 	    {
 	      last++;
+	      e = &ring[last & mask];
+	      if (e->id < rxq->queue_size && ring_buffers[e->id] != ~0)
+		{
+		  u32 dbi = ring_buffers[e->id];
+		  cb = vlib_get_buffer (vm, dbi);
+		  if (cb != pb && !(cb->flags & VLIB_BUFFER_NEXT_PRESENT))
+		    {
+		      vlib_buffer_free_one (vm, dbi);
+		      ring_buffers[e->id] = ~0;
+		    }
+		}
 	      rxq->desc_in_use--;
 	      chain_left--;
 	      n_left--;
