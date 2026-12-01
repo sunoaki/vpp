@@ -404,6 +404,24 @@ ethernet_delete_interface (vnet_main_t * vnm, u32 hw_if_index)
   u32 idx;
 
   hi = vnet_get_hw_interface (vnm, hw_if_index);
+
+  /*
+   * Only an ethernet hardware interface owns a slot in the ethernet interface
+   * pool. A tunnel or another non-ethernet interface allocates hw_instance
+   * from a counter of its own, so using it here would select an unrelated
+   * interface, and the pool_put below would free that interface's slot.
+   */
+  if (hi->hw_class_index != ethernet_hw_interface_class.index)
+    return;
+
+  if (hi->hw_instance >= pool_len (em->interfaces))
+    {
+      clib_warning ("hw_if_index %u hw_instance %u is beyond the ethernet "
+		    "interface pool",
+		    hw_if_index, hi->hw_instance);
+      return;
+    }
+
   ei = pool_elt_at_index (em->interfaces, hi->hw_instance);
 
   /* Delete vlan mapping table for dot1q and dot1ad. */
