@@ -1066,8 +1066,19 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
   return (0);
 
 fail:
-  hash_unset (im->sa_index_by_sa_id, sa->id);
-  tunnel_unresolve (&sa->tunnel);
+  /*
+   * This unlock is the whole teardown. The SA holds exactly one FIB node
+   * lock, so dropping it invokes ipsec_sa_last_lock_gone() -> ipsec_sa_del(),
+   * which unsets the id hash, unresolves the tunnel, destroys sa->ctx,
+   * unregisters the UDP port registered above, frees irt/ort and returns sa
+   * to the pool. Repeating any of that here would run it twice: the port
+   * unregister would trip the assert in ipsec_unregister_udp_port(), and
+   * clearing the runtime slots first would hand ipsec_sa_del() a NULL ort.
+   *
+   * Both branches to this label are taken after fib_node_lock() and before
+   * hash_set(), so the unlock count cannot underflow and the id hash holds
+   * no entry for this SA yet.
+   */
   fib_node_unlock (&sa->node);
   return rv;
 }
