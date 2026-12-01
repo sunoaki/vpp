@@ -1758,6 +1758,7 @@ static void lcp_router_table_special_routes_del (lcp_router_table_t *nlt);
 static void lcp_router_table_mcast_release (lcp_router_table_t *nlt);
 static u32 lcp_router_table_source_count (const lcp_router_table_t *nlt, fib_source_t source);
 static void lcp_router_table_free_if_unused (lcp_router_table_t *nlt);
+static uint32_t lcp_router_table_k2f (uint32_t k);
 
 /*
  * Take a record out of the database after giving up everything it holds: the
@@ -1799,12 +1800,20 @@ lcp_router_table_forget (lcp_router_table_t *nlt)
  *
  * The record found here is the caller's, and the caller releases it, so a
  * record dropped instead comes back as absent rather than as a freed one.
+ *
+ * A record is keyed by the id lcp_router_table_add_or_lock() stored it under,
+ * and that one normalizes the kernel's main (254) and local (255) tables to
+ * table 0, so the same normalization here is what lets an id the kernel or the
+ * FIB reports reach the record. It is idempotent, so a caller that already
+ * normalized its id is not affected.
  */
 static lcp_router_table_t *
 lcp_router_table_find (uint32_t id, fib_protocol_t fproto)
 {
   lcp_router_table_t *nlt;
   uword *p;
+
+  id = lcp_router_table_k2f (id);
 
   p = hash_get (lcp_router_table_db[fproto], id);
   if (NULL == p)
