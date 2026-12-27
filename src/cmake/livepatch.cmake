@@ -36,11 +36,14 @@ if(VPP_ENABLE_SANITIZE_ADDR)
   target_link_options(vpp_patch_pass PRIVATE -fno-sanitize=address)
 endif()
 target_link_libraries(vpp_patch_pass PRIVATE LLVM)
+# Ninja may start compiling consumers before a library dependency has
+# linked. The compiler needs the actual module file for every C object.
+add_custom_target(vpp_patch_pass_ready DEPENDS "$<TARGET_FILE:vpp_patch_pass>")
 install(PROGRAMS tools/vpp-livepatch/vpp-livepatch DESTINATION ${VPP_RUNTIME_DIR} COMPONENT vpp-dev)
 install(FILES "${CMAKE_BINARY_DIR}/livepatch-build-id" DESTINATION share/vpp COMPONENT vpp-dev)
 
 function(vpp_patch_instrument target)
-  add_dependencies(${target} vpp_patch_pass)
+  add_dependencies(${target} vpp_patch_pass_ready)
   target_compile_options(${target} PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:-fpass-plugin=$<TARGET_FILE:vpp_patch_pass>>")
 endfunction()
