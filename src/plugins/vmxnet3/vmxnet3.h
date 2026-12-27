@@ -6,10 +6,11 @@
 #ifndef __included_vmnet_vmnet_h__
 #define __included_vmnet_vmnet_h__
 
-#define foreach_vmxnet3_tx_func_error	       \
-  _(ERROR_PACKETS, "error packets") \
-  _(LINK_DOWN, "link down") \
-  _(NO_FREE_SLOTS, "no free tx slots")
+#define foreach_vmxnet3_tx_func_error                                                              \
+  _ (ERROR_PACKETS, "error packets")                                                               \
+  _ (LINK_DOWN, "link down")                                                                       \
+  _ (NO_FREE_SLOTS, "no free tx slots")                                                            \
+  _ (ISOLATED, "interface isolated for recovery")
 
 typedef enum
 {

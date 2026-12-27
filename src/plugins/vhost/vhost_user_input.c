@@ -1710,6 +1710,8 @@ VLIB_NODE_FN (vhost_user_input_node) (vlib_main_t * vm,
   vec_foreach (pve, pv)
     {
       vui = pool_elt_at_index (vum->vhost_user_interfaces, pve->dev_instance);
+      if (PREDICT_FALSE (vnet_hw_if_is_recovering (vui->hw_if_index)))
+	continue;
       if (vhost_user_is_packed_ring_supported (vui))
 	{
 	  if (vui->features & VIRTIO_FEATURE (VIRTIO_NET_F_CSUM))

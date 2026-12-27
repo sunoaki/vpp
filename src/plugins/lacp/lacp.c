@@ -11,9 +11,114 @@
 #include <vppinfra/hash.h>
 #include <vnet/bonding/node.h>
 #include <lacp/node.h>
+#include <lacp/recovery.h>
+#include <vnet/interface/recovery.h>
 #include <vlib/stats/stats.h>
 
 lacp_main_t lacp_main;
+
+typedef struct
+{
+  u8 isolated;
+  u32 state;
+  f64 since, last;
+  u64 fault_until_ms;
+} lacp_progress_t;
+
+static lacp_progress_t *lacp_progress;
+
+int
+lacp_member_isolated (const member_if_t *member)
+{
+  return member->sw_if_index < vec_len (lacp_progress) &&
+	 clib_atomic_load_acq_n (&lacp_progress[member->sw_if_index].isolated);
+}
+
+void
+lacp_record_progress (vlib_main_t *vm, member_if_t *member, lacp_error_t result)
+{
+  lacp_progress_t *progress = &lacp_progress[member->sw_if_index];
+  f64 now = vlib_time_now (vm);
+  f64 ttl = member->ttl_in_seconds;
+  u32 state = member->actor.state | (member->mux_state << 8) | (member->rx_state << 16);
+  u64 deadline = 0;
+
+  /* Silence, mismatched partner keys and an unsynchronized peer are not local faults. */
+  if (result != LACP_ERROR_NONE || !member->port_enabled ||
+      !(member->partner.state & LACP_STATE_SYNCHRONIZATION) ||
+      member->selected != LACP_PORT_SELECTED || !member->ready ||
+      (member->actor.state & LACP_STEADY_STATE) == LACP_STEADY_STATE)
+    progress->since = 0;
+  else if (!progress->since || progress->state != state || now - progress->last >= ttl)
+    progress->since = now;
+  else if (now - progress->since >= 2 * ttl)
+    deadline = (now + ttl) * 1000;
+
+  progress->last = now;
+  progress->state = state;
+  clib_atomic_store_rel_n (&progress->fault_until_ms, deadline);
+}
+
+static int
+lacp_recovery_applies (const vnet_recovery_target_t *target)
+{
+  member_if_t *member = bond_get_member_by_sw_if_index (target->sw_if_index);
+  return member && member->mode == BOND_MODE_LACP && member->lacp_enabled;
+}
+
+static int
+lacp_recovery_fault (const vnet_recovery_target_t *target)
+{
+  if (!vnet_sw_interface_is_up (vnet_get_main (), target->sw_if_index))
+    return 0;
+  lacp_progress_t *progress = &lacp_progress[target->sw_if_index];
+  return clib_atomic_load_acq_n (&progress->fault_until_ms) >
+	 vlib_time_now (vlib_get_main ()) * 1000;
+}
+
+static void
+lacp_recovery_isolate (const vnet_recovery_target_t *target, int enable)
+{
+  clib_atomic_store_rel_n (&lacp_progress[target->sw_if_index].isolated, enable);
+}
+
+static clib_error_t *
+lacp_recovery_reset (const vnet_recovery_target_t *target)
+{
+  member_if_t *member = bond_get_member_by_sw_if_index (target->sw_if_index);
+  member->last_packet_signature_valid = 0;
+  vec_reset_length (member->last_rx_pkt);
+  vec_reset_length (member->last_marker_pkt);
+  clib_memset (&member->partner, 0, sizeof (member->partner));
+  member->port_enabled = vnet_sw_interface_is_up (vnet_get_main (), target->sw_if_index);
+  lacp_init_neighbor (member, member->actor_admin.system, ntohs (member->actor_admin.port_number),
+		      ntohs (member->actor_admin.key));
+  member->rx_state = LACP_RX_STATE_INITIALIZE;
+  member->mux_state = LACP_MUX_STATE_DETACHED;
+  member->ptx_state = LACP_PTX_STATE_NO_PERIODIC;
+  member->tx_state = LACP_TX_STATE_TRANSMIT;
+  lacp_init_state_machines (vlib_get_main (), member);
+  return 0;
+}
+
+static clib_error_t *
+lacp_recovery_verify (const vnet_recovery_target_t *target)
+{
+  member_if_t *member = bond_get_member_by_sw_if_index (target->sw_if_index);
+  if (member->mux_state != LACP_MUX_STATE_DETACHED || member->selected != LACP_PORT_UNSELECTED ||
+      (member->port_enabled && !lacp_timer_is_running (member->current_while_timer)))
+    return clib_error_return (0, "LACP state machines did not restart");
+  return 0;
+}
+
+static const vnet_recovery_ops_t lacp_recovery = {
+  .name = "lacp",
+  .applies = lacp_recovery_applies,
+  .fault = lacp_recovery_fault,
+  .isolate = lacp_recovery_isolate,
+  .reset = lacp_recovery_reset,
+  .verify = lacp_recovery_verify,
+};
 
 /*
  * Generate lacp pdu
@@ -134,17 +239,17 @@ lacp_periodic (vlib_main_t * vm)
 
   pool_foreach (mif, bm->neighbors)
    {
-    if (mif->port_enabled == 0)
-      continue;
+     if (mif->port_enabled == 0 || lacp_member_isolated (mif))
+       continue;
 
-    actor_state = mif->actor.state;
-    partner_state = mif->partner.state;
-    if (lacp_timer_is_running (mif->current_while_timer) &&
-	lacp_timer_is_expired (vm, mif->current_while_timer))
-      {
-        lacp_machine_dispatch (&lacp_rx_machine, vm, mif,
-			       LACP_RX_EVENT_TIMER_EXPIRED, &mif->rx_state);
-      }
+     actor_state = mif->actor.state;
+     partner_state = mif->partner.state;
+     if (lacp_timer_is_running (mif->current_while_timer) &&
+	 lacp_timer_is_expired (vm, mif->current_while_timer))
+       {
+	 lacp_machine_dispatch (&lacp_rx_machine, vm, mif, LACP_RX_EVENT_TIMER_EXPIRED,
+				&mif->rx_state);
+       }
 
     if (lacp_timer_is_running (mif->periodic_timer) &&
 	lacp_timer_is_expired (vm, mif->periodic_timer))
@@ -183,6 +288,8 @@ lacp_interface_enable_disable (vlib_main_t * vm, bond_if_t * bif,
   lacp_main_t *lm = &lacp_main;
   uword port_number;
 
+  vec_validate (lacp_progress, mif->sw_if_index);
+  lacp_progress[mif->sw_if_index] = (lacp_progress_t) {};
   if (enable)
     {
       lacp_create_periodic_process ();
@@ -295,6 +402,7 @@ lacp_periodic_init (vlib_main_t * vm)
      "marker-ethernet");
 
   bond_register_callback (lacp_interface_enable_disable);
+  vnet_recovery_register_protocol (&lacp_recovery);
 
   return 0;
 }
@@ -319,6 +427,8 @@ void
 lacp_init_neighbor (member_if_t * mif, u8 * hw_address, u16 port_number,
 		    u32 group)
 {
+  lacp_progress[mif->sw_if_index].since = 0;
+  clib_atomic_store_rel_n (&lacp_progress[mif->sw_if_index].fault_until_ms, 0);
   lacp_stop_timer (&mif->wait_while_timer);
   lacp_stop_timer (&mif->current_while_timer);
   lacp_stop_timer (&mif->actor_churn_timer);
@@ -386,7 +496,7 @@ lacp_sw_interface_up_down (vnet_main_t * vnm, u32 sw_if_index, u32 flags)
   mif = bond_get_member_by_sw_if_index (sw_if_index);
   if (mif)
     {
-      if (mif->lacp_enabled == 0)
+      if (mif->lacp_enabled == 0 || lacp_member_isolated (mif))
 	return 0;
 
       /* port_enabled is both admin up and hw link up */
@@ -418,7 +528,7 @@ lacp_hw_interface_up_down (vnet_main_t * vnm, u32 hw_if_index, u32 flags)
   mif = bond_get_member_by_sw_if_index (sw->sw_if_index);
   if (mif)
     {
-      if (mif->lacp_enabled == 0)
+      if (mif->lacp_enabled == 0 || lacp_member_isolated (mif))
 	return 0;
 
       /* port_enabled is both admin up and hw link up */

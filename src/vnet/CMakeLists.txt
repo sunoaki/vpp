@@ -54,6 +54,8 @@ list(APPEND VNET_SOURCES
   interface/rx_queue.c
   interface/tx_queue.c
   interface/runtime.c
+  interface/recovery.c
+  interface/recovery_api.c
   interface/monitor.c
   interface/stats.c
   interface_stats.c
@@ -88,6 +90,8 @@ list(APPEND VNET_HEADERS
   interface/rx_queue_funcs.h
   interface/tx_queue_funcs.h
   interface.h
+  interface/recovery.h
+  interface/tunnel_recovery.h
   interface_funcs.h
   interface_output.h
   ip/ip4_to_ip6.h
@@ -110,6 +114,7 @@ list(APPEND VNET_HEADERS
 list(APPEND VNET_API_FILES
   dev/dev.api
   interface.api
+  interface_recovery.api
   interface_types.api
   ip/ip_types.api
   flow/flow_types.api

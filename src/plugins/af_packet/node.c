@@ -1023,7 +1023,7 @@ VLIB_NODE_FN (af_packet_input_node) (vlib_main_t * vm,
     {
       af_packet_if_t *apif;
       apif = vec_elt_at_index (apm->interfaces, pv[i].dev_instance);
-      if (apif->is_admin_up)
+      if (apif->is_admin_up && !vnet_hw_if_is_recovering (apif->hw_if_index))
 	{
 	  if (apif->is_cksum_gso_enabled)
 	    n_rx_packets += af_packet_device_input_fn (vm, node, frame, apif,

@@ -307,7 +307,8 @@ typedef struct
   _ (NO_FREE_SLOTS, "no free tx slots")                                                            \
   _ (SUBMISSION, "tx submission errors")                                                           \
   _ (COMPLETION, "tx completion errors")                                                           \
-  _ (DEVICE, "device error")
+  _ (DEVICE, "device error")                                                                       \
+  _ (ISOLATED, "interface isolated for recovery")
 
 typedef enum
 {

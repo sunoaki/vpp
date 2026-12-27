@@ -1408,7 +1408,8 @@ VLIB_NODE_FN (rdma_input_node) (vlib_main_t * vm,
       if (PREDICT_TRUE (flags & RDMA_DEVICE_F_ADMIN_UP) == 0)
 	continue;
 
-      if (PREDICT_FALSE (flags & RDMA_DEVICE_F_ERROR))
+      if (PREDICT_FALSE ((flags & RDMA_DEVICE_F_ERROR) ||
+			 vnet_hw_if_is_recovering (rd->hw_if_index)))
 	continue;
 
       if (PREDICT_TRUE (flags & RDMA_DEVICE_F_MLX5DV))

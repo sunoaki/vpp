@@ -7,6 +7,7 @@
 
 #include <vnet/bonding/node.h>
 #include <lacp/node.h>
+#include <lacp/recovery.h>
 
 /*
  *  LACP State = INITIALIZE
@@ -335,9 +336,9 @@ lacp_port_is_moved (vlib_main_t * vm, member_if_t * mif)
 
   pool_foreach (mif2, bm->neighbors) {
       {
-	if ((mif != mif2) && (mif2->rx_state == LACP_RX_STATE_PORT_DISABLED) &&
-	    !memcmp (mif2->partner.system,
-		     lacpdu->partner.port_info.system, 6) &&
+	if ((mif != mif2) && !lacp_member_isolated (mif2) &&
+	    (mif2->rx_state == LACP_RX_STATE_PORT_DISABLED) &&
+	    !memcmp (mif2->partner.system, lacpdu->partner.port_info.system, 6) &&
 	    (mif2->partner.port_number == lacpdu->partner.port_info.port_number))
 	  return 1;
       }

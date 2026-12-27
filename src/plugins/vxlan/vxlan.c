@@ -13,6 +13,7 @@
 #include <vnet/adj/rewrite.h>
 #include <vnet/dpo/drop_dpo.h>
 #include <vnet/interface.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/flow/flow.h>
 #include <vnet/udp/udp_local.h>
 #include <vlib/vlib.h>
@@ -120,8 +121,11 @@ vxlan_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index, u32 flags)
   return /* no error */ 0;
 }
 
+static const vnet_recovery_ops_t vxlan_recovery;
+
 VNET_DEVICE_CLASS (vxlan_device_class, static) = {
   .name = "VXLAN",
+  .recovery = &vxlan_recovery,
   .format_device_name = format_vxlan_name,
   .format_tx_trace = format_vxlan_encap_trace,
   .admin_up_down_function = vxlan_interface_admin_up_down,
@@ -141,8 +145,8 @@ VNET_HW_INTERFACE_CLASS (vxlan_hw_class) = {
   .build_rewrite = default_build_rewrite,
 };
 
-static void
-vxlan_tunnel_restack_dpo (vxlan_tunnel_t * t)
+static dpo_id_t
+vxlan_tunnel_forwarding (const vxlan_tunnel_t *t)
 {
   u8 is_ip4 = ip46_address_is_ip4 (&t->dst);
   dpo_id_t dpo = DPO_INVALID;
@@ -171,11 +175,70 @@ vxlan_tunnel_restack_dpo (vxlan_tunnel_t * t)
 	dpo_copy (&dpo, choice);
     }
 
-  u32 encap_index = is_ip4 ?
-    vxlan4_encap_node.index : vxlan6_encap_node.index;
-  dpo_stack_from_node (encap_index, &t->next_dpo, &dpo);
+  return dpo;
+}
+
+static u32
+vxlan_tunnel_encap_index (const vxlan_tunnel_t *tunnel)
+{
+  return ip46_address_is_ip4 (&tunnel->dst) ? vxlan4_encap_node.index : vxlan6_encap_node.index;
+}
+
+static void
+vxlan_tunnel_restack_dpo (vxlan_tunnel_t *t)
+{
+  dpo_id_t dpo = vxlan_tunnel_forwarding (t);
+  dpo_stack_from_node (vxlan_tunnel_encap_index (t), &t->next_dpo, &dpo);
   dpo_reset (&dpo);
 }
+
+static int
+vxlan_recovery_applies (const vnet_recovery_target_t *target)
+{
+  u32 index = vnet_vxlan_get_tunnel_index (target->sw_if_index);
+  if (index != target->dev_instance || pool_is_free_index (vxlan_main.tunnels, index))
+    return 0;
+  const vxlan_tunnel_t *tunnel = pool_elt_at_index (vxlan_main.tunnels, index);
+  return tunnel->hw_if_index == target->hw_if_index && !ip46_address_is_multicast (&tunnel->dst);
+}
+
+static clib_error_t *
+vxlan_recover (const vnet_recovery_target_t *target, int apply)
+{
+  vxlan_tunnel_t *tunnel = pool_elt_at_index (vxlan_main.tunnels, target->dev_instance);
+  fib_prefix_t destination;
+  fib_prefix_from_ip46_addr (fib_ip_proto (!ip46_address_is_ip4 (&tunnel->dst)), &tunnel->dst,
+			     &destination);
+  if (tunnel->fib_entry_index == FIB_NODE_INDEX_INVALID ||
+      tunnel->fib_entry_index !=
+	fib_table_lookup_exact_match (tunnel->encap_fib_index, &destination))
+    return clib_error_return (0, "VXLAN destination tracking changed");
+
+  dpo_id_t parent = vxlan_tunnel_forwarding (tunnel);
+  clib_error_t *error =
+    dpo_recover_from_node (vxlan_tunnel_encap_index (tunnel), &tunnel->next_dpo, &parent, apply);
+  dpo_reset (&parent);
+  return error;
+}
+
+static clib_error_t *
+vxlan_recovery_check (const vnet_recovery_target_t *target)
+{
+  return vxlan_recover (target, 0);
+}
+
+static clib_error_t *
+vxlan_recovery_reset (const vnet_recovery_target_t *target)
+{
+  return vxlan_recover (target, 1);
+}
+
+static const vnet_recovery_ops_t vxlan_recovery = {
+  .name = "vxlan",
+  .applies = vxlan_recovery_applies,
+  .check = vxlan_recovery_check,
+  .reset = vxlan_recovery_reset,
+};
 
 static vxlan_tunnel_t *
 vxlan_tunnel_from_fib_node (fib_node_t * node)

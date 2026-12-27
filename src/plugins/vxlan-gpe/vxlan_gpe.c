@@ -13,6 +13,7 @@
 #include <vnet/ip/format.h>
 #include <vnet/fib/fib_entry.h>
 #include <vnet/fib/fib_table.h>
+#include <vnet/interface/tunnel_recovery.h>
 #include <vnet/fib/fib_entry_track.h>
 #include <vnet/mfib/mfib_table.h>
 #include <vnet/adj/adj_mcast.h>
@@ -135,13 +136,15 @@ vxlan_gpe_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index,
   return 0;
 }
 
-VNET_DEVICE_CLASS (vxlan_gpe_device_class,static) = {
+static const vnet_recovery_ops_t vxlan_gpe_recovery;
+
+VNET_DEVICE_CLASS (vxlan_gpe_device_class, static) = {
   .name = "VXLAN_GPE",
+  .recovery = &vxlan_gpe_recovery,
   .format_device_name = format_vxlan_gpe_name,
   .format_tx_trace = format_vxlan_gpe_encap_trace,
   .admin_up_down_function = vxlan_gpe_interface_admin_up_down,
 };
-
 
 /**
  * @brief Formatting function for tracing VXLAN GPE with length
@@ -166,18 +169,62 @@ VNET_HW_INTERFACE_CLASS (vxlan_gpe_hw_class) = {
   .build_rewrite = default_build_rewrite,
 };
 
-static void
-vxlan_gpe_tunnel_restack_dpo (vxlan_gpe_tunnel_t * t)
+static vnet_tunnel_forwarding_t
+vxlan_gpe_forwarding (vxlan_gpe_tunnel_t *tunnel)
 {
-  dpo_id_t dpo = DPO_INVALID;
-  u32 encap_index = vxlan_gpe_encap_node.index;
-  fib_forward_chain_type_t forw_type = ip46_address_is_ip4 (&t->remote) ?
-    FIB_FORW_CHAIN_TYPE_UNICAST_IP4 : FIB_FORW_CHAIN_TYPE_UNICAST_IP6;
-
-  fib_entry_contribute_forwarding (t->fib_entry_index, forw_type, &dpo);
-  dpo_stack_from_node (encap_index, &t->next_dpo, &dpo);
-  dpo_reset (&dpo);
+  return (vnet_tunnel_forwarding_t) {
+    .destination = &tunnel->remote,
+    .entry = tunnel->fib_entry_index,
+    .fib_index = tunnel->encap_fib_index,
+    .encap_node = vxlan_gpe_encap_node.index,
+    .next = &tunnel->next_dpo,
+  };
 }
+
+static void
+vxlan_gpe_tunnel_restack_dpo (vxlan_gpe_tunnel_t *tunnel)
+{
+  vnet_tunnel_forwarding_t forwarding = vxlan_gpe_forwarding (tunnel);
+  vnet_tunnel_restack (&forwarding);
+}
+
+static int
+vxlan_gpe_recovery_applies (const vnet_recovery_target_t *target)
+{
+  if (pool_is_free_index (vxlan_gpe_main.tunnels, target->dev_instance))
+    return 0;
+  const vxlan_gpe_tunnel_t *tunnel =
+    pool_elt_at_index (vxlan_gpe_main.tunnels, target->dev_instance);
+  return tunnel->sw_if_index == target->sw_if_index && tunnel->hw_if_index == target->hw_if_index &&
+	 !ip46_address_is_multicast (&tunnel->remote);
+}
+
+static clib_error_t *
+vxlan_gpe_recover (const vnet_recovery_target_t *target, int apply)
+{
+  vxlan_gpe_tunnel_t *tunnel = pool_elt_at_index (vxlan_gpe_main.tunnels, target->dev_instance);
+  vnet_tunnel_forwarding_t forwarding = vxlan_gpe_forwarding (tunnel);
+  return vnet_tunnel_recover (&forwarding, apply);
+}
+
+static clib_error_t *
+vxlan_gpe_recovery_check (const vnet_recovery_target_t *target)
+{
+  return vxlan_gpe_recover (target, 0);
+}
+
+static clib_error_t *
+vxlan_gpe_recovery_reset (const vnet_recovery_target_t *target)
+{
+  return vxlan_gpe_recover (target, 1);
+}
+
+static const vnet_recovery_ops_t vxlan_gpe_recovery = {
+  .name = "vxlan-gpe",
+  .applies = vxlan_gpe_recovery_applies,
+  .check = vxlan_gpe_recovery_check,
+  .reset = vxlan_gpe_recovery_reset,
+};
 
 static vxlan_gpe_tunnel_t *
 vxlan_gpe_tunnel_from_fib_node (fib_node_t * node)
@@ -677,6 +724,7 @@ int vnet_vxlan_gpe_add_del_tunnel
       sw_if_index = t->sw_if_index;
       vnet_sw_interface_set_flags (vnm, t->sw_if_index, 0 /* down */ );
       vnet_sw_interface_t *si = vnet_get_sw_interface (vnm, t->sw_if_index);
+      vnet_recovery_forget (t->sw_if_index);
       si->flags |= VNET_SW_INTERFACE_FLAG_HIDDEN;
       set_int_l2_mode (ngm->vlib_main, vnm, MODE_L3, t->sw_if_index, 0,
 		       L2_BD_PORT_TYPE_NORMAL, 0, 0);

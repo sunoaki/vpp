@@ -126,10 +126,32 @@ vnet_dev_get_port_from_sw_if_index (u32 sw_if_index)
   vnet_sw_interface_t *si;
 
   si = vnet_get_sw_interface_or_null (vnm, sw_if_index);
-  if (!si)
+  if (!si || si->type != VNET_SW_INTERFACE_TYPE_HARDWARE)
     return 0;
 
   return vnet_dev_get_port_from_hw_if_index (si->hw_if_index);
+}
+
+static_always_inline vnet_dev_port_t *
+vnet_dev_secondary_port (u32 sw_if_index)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_sw_interface_t *sw = vnet_get_sw_interface_or_null (vnm, sw_if_index);
+  if (!sw || sw->type != VNET_SW_INTERFACE_TYPE_HARDWARE)
+    return 0;
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, sw->hw_if_index);
+  vnet_dev_instance_t *instance = vnet_dev_get_dev_instance (hw->dev_instance);
+  if (!instance || instance->is_primary_if)
+    return 0;
+  vnet_dev_port_t *port = instance->port;
+  if (!port->interfaces ||
+      pool_is_free_index (port->interfaces->secondary_interfaces, instance->sec_if_index))
+    return 0;
+  vnet_dev_port_interface_t *secondary =
+    vnet_dev_port_get_sec_if_by_index (port, instance->sec_if_index);
+  if (secondary->sw_if_index != sw_if_index || secondary->hw_if_index != hw->hw_if_index)
+    return 0;
+  return port;
 }
 
 static_always_inline vnet_dev_t *
@@ -336,6 +358,15 @@ vnet_dev_get_rx_node_runtime (vlib_node_runtime_t *node)
   return (void *) node->runtime_data;
 }
 
+static_always_inline int
+vnet_dev_tx_isolated (vlib_main_t *vm, vnet_dev_tx_queue_t *queue, vlib_frame_t *frame)
+{
+  if (PREDICT_TRUE (!clib_atomic_load_acq_n (&queue->port->recovery_isolated)))
+    return 0;
+  vlib_buffer_free (vm, vlib_frame_vector_args (frame), frame->n_vectors);
+  return 1;
+}
+
 static_always_inline vnet_dev_tx_node_runtime_t *
 vnet_dev_get_tx_node_runtime (vlib_node_runtime_t *node)
 {
@@ -355,7 +386,7 @@ foreach_vnet_dev_rx_queue_runtime_helper (vlib_node_runtime_t *node,
   next:
     rxq = rxq->next_on_thread;
 
-  if (PREDICT_FALSE (rxq == 0))
+  if (PREDICT_FALSE (rxq == 0 || clib_atomic_load_acq_n (&rxq->port->recovery_isolated)))
     return 0;
 
   if (PREDICT_TRUE (rxq->runtime_request.as_number == 0))

@@ -1,6 +1,7 @@
 import socket
 import abc
 import reprlib
+import time
 
 from util import Host, mk_ll_addr
 from vpp_papi import VppEnum
@@ -18,6 +19,26 @@ def remote_host_ip4_172_16_generator(sw_if_index: int, host_index: int):
 
 def remote_host_ip6_fd01_generator(sw_if_index: int, host_index: int):
     return "fd01:%x::%x" % (sw_if_index, host_index)
+
+
+def recover_interface_driver(test, index):
+    """Wait for driver recovery and check interface identity and state."""
+    before = test.vapi.sw_interface_dump(sw_if_index=index)[0]
+    job = test.vapi.interface_recovery_request(sw_if_index=index, scope="driver")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = test.vapi.maintenance_get(job_id=job.job_id)
+        if result.state >= 2:
+            test.assertEqual(result.state, 2, result.detail)
+            test.assertEqual(result.barriers, 0)
+            break
+        test.sleep(0.01)
+    else:
+        test.fail(f"Driver recovery job {job.job_id} timed out")
+
+    after = test.vapi.sw_interface_dump(sw_if_index=index)[0]
+    for field in ("sw_if_index", "interface_name", "flags", "mtu"):
+        test.assertEqual(getattr(before, field), getattr(after, field))
 
 
 class VppInterface(metaclass=abc.ABCMeta):
@@ -377,6 +398,9 @@ class VppInterface(metaclass=abc.ABCMeta):
             is_no=is_no,
         )
         return self
+
+    def recover_driver(self):
+        recover_interface_driver(self.test, self.sw_if_index)
 
     def admin_up(self):
         """Put interface ADMIN-UP."""

@@ -1281,6 +1281,87 @@ jobs:
             python3 -c 'import json,sys; d=json.load(sys.stdin); print([len(s["suites"].split()) for s in d])'
           echo "shards=${shards_json}" >> "$GITHUB_OUTPUT"
 
+  livepatch:
+    name: Live patch and recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    container:
+      image: debian:trixie
+      options: --shm-size=2g
+    defaults:
+      run:
+        shell: bash
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      VPP_LIVEPATCH_VERSION_TEST: "1"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq sudo make git bash iproute2 clang-19 llvm-19-dev libssl-dev openssl binutils
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build instrumented VPP
+        run: |
+          git config --global --add safe.directory "$PWD"
+          if ! git describe --long --match 'v*' >/dev/null 2>&1; then
+            echo "0.0.0-release+$(git log -1 --format=%ct).$(git rev-list --count HEAD)-g$(git rev-parse --short=7 HEAD)" > src/scripts/.version
+          fi
+          make UNATTENDED=yes install-dep
+          make UNATTENDED=yes build
+          build=build-root/build-vpp_debug-native/vpp
+          test -s "$build/livepatch-build-id"
+          test "$(cat "$build/livepatch-commit")" = "$(git rev-parse HEAD)"
+          cmp "$build/livepatch-build-id" build-root/install-vpp_debug-native/vpp/share/vpp/livepatch-build-id
+      - name: Exercise patch admission and interface recovery
+        run: |
+          set -euo pipefail
+          run_maintenance_suites() {
+            local workers=$1 suites=$2 log="$RUNNER_TEMP/maintenance-$1.log"
+            make UNATTENDED=yes TEST_JOBS=1 RETRIES=0 USE_SMT=yes \
+              VPP_WORKER_COUNT="$workers" TEST="$suites" test-debug 2>&1 | tee "$log"
+            python3 - "$log" "$suites" <<'PY'
+          import ast
+          import re
+          import sys
+          from pathlib import Path
+
+          expected = 0
+          for suite in sys.argv[2].split(","):
+              tree = ast.parse(Path(f"test/test_{suite}.py").read_text())
+              expected += sum(isinstance(method, ast.FunctionDef) and method.name.startswith("test_")
+                              for cls in tree.body if isinstance(cls, ast.ClassDef) for method in cls.body)
+          output = re.sub(r"\x1b\[[0-9;]*m", "", Path(sys.argv[1]).read_text(errors="replace"))
+          for label in ("Scheduled tests", "Executed tests", "Passed tests"):
+              counts = re.findall(rf"^\s*{label}: (\d+)\s*$", output, re.M)
+              if not expected or counts != [str(expected)]:
+                  sys.exit(f"::error::{label} expected {expected}, got {counts}")
+          PY
+          }
+          run_maintenance_suites 0 livepatch,livepatch_tool,interface_recovery,lacp
+          test "$(nproc)" -ge 3
+          run_maintenance_suites 2 livepatch,interface_recovery
+      - name: Record compiler inventory
+        if: always()
+        run: |
+          root=build-root/install-vpp_debug-native/vpp
+          find "$root" -type f \( -name vpp -o -name '*.so*' \) -print0 |
+            while IFS= read -r -d '' image; do
+              if readelf -SW "$image" | grep -F '.vpp_livepatch' >/dev/null; then
+                src/tools/vpp-livepatch/vpp-livepatch inventory "$image"
+              fi
+            done > livepatch-inventory.jsonl
+          test -s livepatch-inventory.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: livepatch-inventory
+          path: |
+            livepatch-inventory.jsonl
+            build-root/build-vpp_debug-native/vpp/livepatch-build-id
+
   build-test:
     # It builds the tree and, on a tunnel regression, runs the ESP negative
     # control. It runs no suite: the shards of the test job do that.

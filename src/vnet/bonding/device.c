@@ -7,6 +7,7 @@
 #include <vnet/ip-neighbor/ip4_neighbor.h>
 #include <vnet/ip-neighbor/ip6_neighbor.h>
 #include <vnet/bonding/node.h>
+#include <vnet/interface/recovery.h>
 
 #define foreach_bond_tx_error                                                 \
   _ (NONE, "no error")                                                        \
@@ -460,7 +461,7 @@ VNET_DEVICE_CLASS_TX_FN (bond_dev_class) (vlib_main_t * vm,
 						  thread_index);
   u32 p, sw_if_index, n_numa_members;
 
-  if (PREDICT_FALSE (bif->admin_up == 0))
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (bif->hw_if_index) || bif->admin_up == 0))
     {
       vlib_buffer_free (vm, vlib_frame_vector_args (frame), frame->n_vectors);
       vlib_increment_simple_counter (vnet_main.interface_main.sw_if_counters +
@@ -621,8 +622,117 @@ VLIB_REGISTER_NODE (bond_process_node) = {
   .name = "bond-process",
 };
 
+#ifndef CLIB_MARCH_VARIANT
+static int
+bond_member_ready (member_if_t *member)
+{
+  return vnet_sw_interface_is_up (vnet_get_main (), member->sw_if_index) &&
+	 (!member->lacp_enabled || member->distributing);
+}
+
+static int
+bond_recovery_fault (const vnet_recovery_target_t *target)
+{
+  bond_if_t *bond = bond_get_bond_if_by_dev_instance (target->dev_instance);
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 *index, expected = 0;
+  int inconsistent = 0;
+  clib_spinlock_lock_if_init (&bond->lockp);
+  vec_foreach (index, bond->members)
+    {
+      member_if_t *member = bond_get_member_by_sw_if_index (*index);
+      if (bond_member_ready (member))
+	{
+	  expected++;
+	  if (vec_search (bond->active_members, *index) == ~0)
+	    inconsistent = 1;
+	}
+    }
+  int admin_up = vnet_sw_interface_is_admin_up (vnm, target->sw_if_index);
+  inconsistent |= expected != vec_len (bond->active_members) || bond->admin_up != admin_up ||
+		  vnet_hw_interface_is_link_up (vnm, target->hw_if_index) != (admin_up && expected);
+  clib_spinlock_unlock_if_init (&bond->lockp);
+  return inconsistent;
+}
+
+static void
+bond_restore_member (bond_if_t *bond, u32 index)
+{
+  member_if_t *member = bond_get_member_by_sw_if_index (index);
+  if (!member || member->bif_dev_instance != bond->dev_instance ||
+      vec_search (bond->active_members, index) != ~0)
+    return;
+  if (!member->lacp_enabled)
+    member->port_enabled = vnet_sw_interface_is_up (vnet_get_main (), index);
+  if (!bond_member_ready (member))
+    return;
+  vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnet_get_main (), index);
+  member->is_local_numa = vlib_get_main ()->numa_node == hw->numa_node;
+  if (bond->numa_only && member->is_local_numa)
+    {
+      vec_insert_elts (bond->active_members, &index, 1, bond->n_numa_members);
+      bond->n_numa_members++;
+    }
+  else
+    vec_add1 (bond->active_members, index);
+}
+
+static clib_error_t *
+bond_recovery_reset (const vnet_recovery_target_t *target)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  bond_if_t *bond = bond_get_bond_if_by_dev_instance (target->dev_instance);
+  clib_spinlock_lock_if_init (&bond->lockp);
+  u32 *previous = bond->active_members;
+  bond->active_members = 0;
+  bond->n_numa_members = 0;
+  bond->admin_up = vnet_sw_interface_is_admin_up (vnm, target->sw_if_index);
+  /* Preserve existing load-balancing order and active-backup tie breaking. */
+  u32 *index;
+  vec_foreach (index, previous)
+    if (vec_search (bond->members, *index) != ~0)
+      bond_restore_member (bond, *index);
+  vec_foreach (index, bond->members)
+    bond_restore_member (bond, *index);
+  if (bond->mode == BOND_MODE_ACTIVE_BACKUP && vec_len (bond->active_members))
+    {
+      if (!vec_len (previous) || previous[0] != bond->active_members[0])
+	vlib_process_signal_event (vlib_get_main (), bond_process_node.index, BOND_SEND_GARP_NA,
+				   bond->hw_if_index);
+      bond_sort_members (bond);
+    }
+  int link_up = bond->admin_up && vec_len (bond->active_members);
+  clib_spinlock_unlock_if_init (&bond->lockp);
+  vec_free (previous);
+
+  vnet_hw_interface_flags_t flags = vnet_hw_interface_get_flags (vnm, target->hw_if_index);
+  flags &= ~VNET_HW_INTERFACE_FLAG_LINK_UP;
+  if (link_up)
+    flags |= VNET_HW_INTERFACE_FLAG_LINK_UP;
+  return vnet_hw_interface_set_flags (vnm, target->hw_if_index, flags);
+}
+
+static clib_error_t *
+bond_recovery_verify (const vnet_recovery_target_t *target)
+{
+  if (bond_recovery_fault (target))
+    return clib_error_return (0, "bond membership or link state inconsistent");
+  return 0;
+}
+
+static const vnet_recovery_ops_t bond_recovery = {
+  .name = "bond",
+  .fault = bond_recovery_fault,
+  .reset = bond_recovery_reset,
+  .verify = bond_recovery_verify,
+};
+#endif
+
 VNET_DEVICE_CLASS (bond_dev_class) = {
   .name = "bond",
+#ifndef CLIB_MARCH_VARIANT
+  .recovery = &bond_recovery,
+#endif
   .tx_function_n_errors = BOND_TX_N_ERROR,
   .tx_function_error_strings = bond_tx_error_strings,
   .format_device_name = format_bond_interface_name,
@@ -631,7 +741,6 @@ VNET_DEVICE_CLASS (bond_dev_class) = {
   .format_tx_trace = format_bond_tx_trace,
   .mac_addr_add_del_function = bond_add_del_mac_address,
 };
-
 
 static clib_error_t *
 bond_member_interface_add_del (vnet_main_t * vnm, u32 sw_if_index, u32 is_add)

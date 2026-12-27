@@ -649,7 +649,7 @@ VLIB_NODE_FN (tap_input_node)
   vec_foreach (p, pv)
     {
       tap_if_t *tif = pool_elt_at_index (tm->interfaces, p->dev_instance);
-      if (tif->admin_up)
+      if ((tif->admin_up) && !vnet_hw_if_is_recovering (tif->hw_if_index))
 	n_rx += tap_device_input_one_inline (vm, node, tif, p->queue_id);
     }
 

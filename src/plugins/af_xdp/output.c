@@ -102,19 +102,18 @@ af_xdp_device_output_tx_db (vlib_main_t *vm, const vlib_node_runtime_t *node, af
     {
       const struct msghdr msg = {};
       int ret;
-      /* On tx, xsk socket will only tx up to TX_BATCH_SIZE, as defined in
-       * kernel net/xdp/xsk.c. Unfortunately we do not know how much this is,
-       * our only option is to retry until everything is sent... */
+      /* Bound retries by the number of posted descriptors so a stuck socket
+       * cannot prevent this worker from reaching the next loop boundary. */
+      u32 attempts = txq->tx.size;
       do
 	{
 	  ret = sendmsg (txq->xsk_fd, &msg, MSG_DONTWAIT);
 	}
-      while (ret < 0 && EAGAIN == errno);
+      while (ret < 0 && EAGAIN == errno && --attempts);
       if (PREDICT_FALSE (ret < 0))
 	{
-	  /* not EAGAIN: something bad is happening */
 	  vlib_error_count (vm, node->node_index, AF_XDP_TX_ERROR_SYSCALL_FAILURES, 1);
-	  af_xdp_device_error (ad, "tx poll() failed");
+	  af_xdp_device_error (ad, "tx sendmsg() failed");
 	}
     }
 
@@ -380,6 +379,12 @@ VNET_DEVICE_CLASS_TX_FN (af_xdp_device_class)
   af_xdp_main_t *rm = &af_xdp_main;
   vnet_interface_output_runtime_t *ord = (void *) node->runtime_data;
   af_xdp_device_t *ad = pool_elt_at_index (rm->devices, ord->dev_instance);
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (ad->hw_if_index)))
+    {
+      vlib_buffer_free (vm, vlib_frame_vector_args (frame), frame->n_vectors);
+      vlib_error_count (vm, node->node_index, AF_XDP_TX_ERROR_ISOLATED, frame->n_vectors);
+      return 0;
+    }
   const vnet_hw_if_tx_frame_t *tf = vlib_frame_scalar_args (frame);
   const int shared_queue = tf->shared_queue;
   af_xdp_txq_t *txq = vec_elt_at_index (ad->txqs, tf->queue_id);

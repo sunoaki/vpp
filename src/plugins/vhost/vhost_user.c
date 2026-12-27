@@ -25,6 +25,7 @@
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/devices/devices.h>
 #include <vnet/feature/feature.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/interface/rx_queue_funcs.h>
 #include <vnet/interface/tx_queue_funcs.h>
 
@@ -1384,6 +1385,97 @@ VLIB_REGISTER_NODE (vhost_user_process_node,static) = {
     .function = vhost_user_process,
     .type = VLIB_NODE_TYPE_PROCESS,
     .name = "vhost-user-process",
+};
+
+static vhost_user_intf_t *
+vhost_user_recovery_interface (const vnet_recovery_target_t *target)
+{
+  return pool_elt_at_index (vhost_user_main.vhost_user_interfaces, target->dev_instance);
+}
+
+static clib_error_t *
+vhost_user_recovery_check (const vnet_recovery_target_t *target)
+{
+  vhost_user_intf_t *vui = vhost_user_recovery_interface (target);
+  u32 qid;
+  if (!vhost_user_intf_ready (vui))
+    {
+      if (vui->clib_file_index == ~0 && vui->unix_server_index != ~0)
+	return clib_error_return (0, "vhost-user listener is waiting for a peer");
+      FOR_ALL_VHOST_RX_TXQ (qid, vui)
+      if (vui->vrings[qid].started || vui->vrings[qid].kickfd_idx != ~0)
+	return clib_error_return (0, "vhost-user ring %u is still active", qid);
+      return 0;
+    }
+  FOR_ALL_VHOST_RX_TXQ (qid, vui)
+  {
+    vhost_user_vring_t *ring = &vui->vrings[qid];
+    if (!ring->started || !ring->enabled)
+      continue;
+    if (ring->queue_index == ~0 || !ring->desc || !ring->avail || !ring->used)
+      return clib_error_return (0, "vhost-user ring %u is incomplete", qid);
+    if ((qid & 1) && ring->mode != VNET_HW_IF_RX_MODE_POLLING && ring->kickfd_idx == ~0)
+      return clib_error_return (0, "vhost-user ring %u lacks an interrupt fd", qid);
+  }
+  return 0;
+}
+
+static clib_error_t *
+vhost_user_recovery_reset (const vnet_recovery_target_t *target)
+{
+  vhost_user_intf_t *vui = vhost_user_recovery_interface (target);
+  if (!vhost_user_intf_ready (vui))
+    {
+      if (vui->clib_file_index != ~0)
+	vhost_user_if_disconnect (vui);
+      if (vui->unix_server_index == ~0)
+	vlib_process_signal_event (vlib_get_main (), vhost_user_process_node.index, 0, 0);
+      return 0;
+    }
+
+  /* The guest's TX rings are the local RX queues. Keep both parties' cursors. */
+  u32 qid;
+  FOR_ALL_VHOST_TXQ (qid, vui)
+  {
+    vhost_user_vring_t *ring = &vui->vrings[qid];
+    if (ring->started && ring->enabled)
+      vhost_user_set_operation_mode (vui, ring);
+  }
+  vhost_user_update_iface_state (vui);
+  return 0;
+}
+
+static clib_error_t *
+vhost_user_recovery_verify (const vnet_recovery_target_t *target)
+{
+  vhost_user_intf_t *vui = vhost_user_recovery_interface (target);
+  if (!vui->is_ready)
+    {
+      if (vui->clib_file_index != ~0)
+	return clib_error_return (0, "vhost-user handshake did not reset");
+      return 0;
+    }
+  u32 qid;
+  FOR_ALL_VHOST_TXQ (qid, vui)
+  {
+    vhost_user_vring_t *ring = &vui->vrings[qid];
+    if (!ring->started || !ring->enabled)
+      continue;
+    int polling = ring->mode == VNET_HW_IF_RX_MODE_POLLING;
+    int masked = vhost_user_is_packed_ring_supported (vui) ?
+		   ring->used_event->flags == VRING_EVENT_F_DISABLE :
+		   !!(ring->used->flags & VRING_USED_F_NO_NOTIFY);
+    if (masked != polling)
+      return clib_error_return (0, "vhost-user notification mismatch on ring %u", qid);
+  }
+  return 0;
+}
+
+const vnet_recovery_ops_t vhost_user_recovery = {
+  .name = "vhost-user",
+  .check = vhost_user_recovery_check,
+  .reset = vhost_user_recovery_reset,
+  .verify = vhost_user_recovery_verify,
 };
 
 /**

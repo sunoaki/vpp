@@ -17,4 +17,5 @@ Core Architecture
     bihash
     buildsystem/index
     multi_thread
+    livepatch
 

@@ -559,6 +559,8 @@ VLIB_NODE_FN (dpdk_input_node) (vlib_main_t * vm, vlib_node_runtime_t * node,
   for (int i = 0; i < vec_len (pv); i++)
     {
       xd = vec_elt_at_index (dm->devices, pv[i].dev_instance);
+      if (PREDICT_FALSE (clib_atomic_load_acq_n (&xd->recovery_isolated)))
+	continue;
       n_rx_packets +=
 	dpdk_device_input (vm, dm, xd, node, thread_index, pv[i].queue_id);
     }

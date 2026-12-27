@@ -1,0 +1,10 @@
+---
+name: Live patching
+maintainer: Dave Barach <vpp@barachs.net>
+description: Signed replacement of compiled functions and static graph nodes
+state: development
+features:
+  - Default Linux instrumentation and signed patches built for a target commit
+  - Per-thread publication, callback lifetime tracking and rollback
+  - Explicit migration callbacks and dependency checks
+properties: [API, CLI, STATS, MULTITHREAD]

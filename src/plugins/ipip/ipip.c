@@ -12,6 +12,8 @@
 #include <vnet/adj/adj_midchain.h>
 #include <vnet/fib/ip4_fib.h>
 #include <vnet/fib/ip6_fib.h>
+#include <vnet/fib/fib_table.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/ip/format.h>
 #include <vnet/teib/teib.h>
 #include <vnet/tunnel/tunnel_dp.h>
@@ -537,15 +539,54 @@ ipip_tunnel_desc (u32 sw_if_index,
   return (0);
 }
 
-VNET_DEVICE_CLASS(ipip_device_class) = {
-    .name = "IPIP tunnel device",
-    .format_device_name = format_ipip_tunnel_name,
-    .format_device = format_ipip_device,
-    .format_tx_trace = format_ipip_tx_trace,
-    .admin_up_down_function = ipip_interface_admin_up_down,
-    .ip_tun_desc = ipip_tunnel_desc,
+static int
+ipip_recovery_applies (const vnet_recovery_target_t *target)
+{
+  const ipip_tunnel_t *tunnel = ipip_tunnel_db_find_by_sw_if_index (target->sw_if_index);
+  return tunnel && tunnel->dev_instance == target->dev_instance &&
+	 tunnel->hw_if_index == target->hw_if_index && tunnel->mode == IPIP_MODE_P2P;
+}
+
+static clib_error_t *
+ipip_recover (const vnet_recovery_target_t *target, int apply)
+{
+  const ipip_tunnel_t *tunnel = ipip_tunnel_db_find_by_sw_if_index (target->sw_if_index);
+  int is_ip6 = tunnel->transport == IPIP_TRANSPORT_IP6;
+  fib_prefix_t destination;
+  fib_prefix_from_ip46_addr (fib_ip_proto (is_ip6), &tunnel->tunnel_dst, &destination);
+  fib_node_index_t entry = fib_table_lookup_exact_match (tunnel->fib_index, &destination);
+  u32 rewrite_len = is_ip6 ? sizeof (ip6_header_t) : sizeof (ip4_header_t);
+  return adj_midchain_recover (target->sw_if_index, entry, rewrite_len, apply);
+}
+
+static clib_error_t *
+ipip_recovery_check (const vnet_recovery_target_t *target)
+{
+  return ipip_recover (target, 0);
+}
+
+static clib_error_t *
+ipip_recovery_reset (const vnet_recovery_target_t *target)
+{
+  return ipip_recover (target, 1);
+}
+
+static const vnet_recovery_ops_t ipip_recovery = {
+  .name = "ipip",
+  .applies = ipip_recovery_applies,
+  .check = ipip_recovery_check,
+  .reset = ipip_recovery_reset,
+};
+
+VNET_DEVICE_CLASS (ipip_device_class) = { .name = "IPIP tunnel device",
+					  .recovery = &ipip_recovery,
+					  .format_device_name = format_ipip_tunnel_name,
+					  .format_device = format_ipip_device,
+					  .format_tx_trace = format_ipip_tx_trace,
+					  .admin_up_down_function = ipip_interface_admin_up_down,
+					  .ip_tun_desc = ipip_tunnel_desc,
 #ifdef SOON
-    .clear counter = 0;
+					  .clear counter = 0;
 #endif
 };
 

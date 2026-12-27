@@ -458,7 +458,7 @@ VLIB_NODE_FN (vmxnet3_input_node) (vlib_main_t * vm,
     {
       vmxnet3_device_t *vd;
       vd = vec_elt_at_index (vmxm->devices, pve->dev_instance);
-      if ((vd->flags & VMXNET3_DEVICE_F_ADMIN_UP) == 0)
+      if (!(vd->flags & VMXNET3_DEVICE_F_ADMIN_UP) || vnet_hw_if_is_recovering (vd->hw_if_index))
 	continue;
       n_rx += vmxnet3_device_input_inline (vm, node, frame, vd, pve->queue_id);
     }

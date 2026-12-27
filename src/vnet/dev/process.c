@@ -34,6 +34,9 @@ typedef struct
   vnet_dev_event_t event;
   u8 reply_needed : 1;
   u8 completed : 1;
+  u8 started : 1;
+  u8 cancelled : 1;
+  u8 recovery : 1;
   vnet_dev_rv_t rv;
   u32 calling_process_index;
   union
@@ -93,11 +96,16 @@ vnet_dev_event_data_alloc (vlib_main_t *vm, vnet_dev_t *dev)
   return ed;
 }
 
-void
-vnet_dev_event_data_free (vlib_main_t *vm, vnet_dev_t *dev,
-			  vnet_dev_event_data_t *ed)
+static void
+complete_event (vnet_dev_event_data_t *ed, vnet_dev_rv_t rv)
 {
-  clib_mem_free (ed);
+  if (!ed->reply_needed)
+    {
+      clib_mem_free (ed);
+      return;
+    }
+  ed->rv = rv;
+  ed->completed = 1;
 }
 
 static void
@@ -116,6 +124,12 @@ vnet_dev_process_one_event (vlib_main_t *vm, vnet_dev_t *dev,
   vnet_dev_port_t *p;
   vnet_dev_rv_t rv = VNET_DEV_OK;
 
+  if (ed->cancelled || dev->process_node_quit)
+    {
+      complete_event (ed, VNET_DEV_ERR_NOT_READY);
+      return;
+    }
+  ed->started = 1;
   switch (ed->event)
     {
     case VNET_DEV_EVENT_CLOCK:
@@ -173,13 +187,7 @@ vnet_dev_process_one_event (vlib_main_t *vm, vnet_dev_t *dev,
     default:
       ASSERT (0);
     }
-  if (ed->reply_needed)
-    {
-      ed->rv = rv;
-      ed->completed = 1;
-    }
-  else
-    vnet_dev_event_data_free (vm, dev, ed);
+  complete_event (ed, rv);
 }
 
 static uword
@@ -218,6 +226,8 @@ vnet_dev_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 	  vec_foreach (edp, event_data)
 	    vnet_dev_process_one_event (vm, dev, *edp);
 	  vec_reset_length (event_data);
+	  if (dev->process_node_quit)
+	    break;
 	}
 
       next = CLIB_F64_MAX;
@@ -251,6 +261,17 @@ vnet_dev_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 
   log_debug (dev, "process '%U' quit", format_vlib_node_name, vm,
 	     rt->node_index);
+  /* Teardown can yield. Finish queued requests before the node is reused. */
+  vnet_dev_free (vm, dev);
+  uword type;
+  while ((new_event_data = vlib_process_get_event_data (vm, &type)))
+    {
+      vec_foreach (edp, new_event_data)
+	complete_event (*edp, VNET_DEV_ERR_NOT_READY);
+      vlib_process_put_event_data (vm, new_event_data);
+    }
+  *(vnet_dev_t **) vlib_node_get_runtime_data (vm, rt->node_index) = 0;
+  clib_mem_free (dev);
   vlib_node_set_state (vm, rt->node_index, VLIB_NODE_STATE_DISABLED);
   vlib_node_rename (vm, rt->node_index, "deleted-%u", rt->node_index);
 
@@ -356,12 +377,25 @@ vnet_dev_process_event_send_and_wait (vlib_main_t *vm, vnet_dev_t *dev,
 	    }
 	}
       while (vlib_time_now (vm) - t0 < 5.0);
+
+      /* A recovery holds the port until restart_port returns. Other callbacks
+       * may borrow the caller's stack, so cancel only before dispatch. */
+      if (ed->recovery || (!ed->started && ed->event != VNET_DEV_EVENT_PROCESS_QUIT))
+	{
+	  ed->cancelled = !ed->recovery;
+	  ed->reply_needed = 0;
+	  return VNET_DEV_ERR_TIMEOUT;
+	}
+      log_warn (dev, "waiting for device event %u to release caller resources", ed->event);
+      while (!ed->completed)
+	vlib_process_suspend (vm, max_interval);
+      rv = ed->rv;
     }
   else
     rv = ed->rv;
 
 done:
-  vnet_dev_event_data_free (vm, dev, ed);
+  clib_mem_free (ed);
   return rv;
 }
 
@@ -377,8 +411,6 @@ static int
 _vnet_dev_poll_add (vlib_main_t *vm, vnet_dev_t *dev,
 		    vnet_dev_periodic_op_t pop)
 {
-  vnet_dev_event_data_t *ed = vnet_dev_event_data_alloc (vm, dev);
-  *ed = (vnet_dev_event_data_t){ .event = VNET_DEV_EVENT_PERIODIC_START };
   vnet_dev_periodic_op_t *p;
 
   pool_foreach (p, dev->periodic_ops)
@@ -388,15 +420,17 @@ _vnet_dev_poll_add (vlib_main_t *vm, vnet_dev_t *dev,
   pool_get_zero (dev->periodic_ops, p);
   *p = pop;
   if (pool_elts (dev->periodic_ops) == 1)
-    vnet_dev_process_event_send (vm, dev, ed);
+    {
+      vnet_dev_event_data_t *ed = vnet_dev_event_data_alloc (vm, dev);
+      ed->event = VNET_DEV_EVENT_PERIODIC_START;
+      vnet_dev_process_event_send (vm, dev, ed);
+    }
   return 1;
 }
 
 static int
 _vnet_dev_poll_remove (vlib_main_t *vm, vnet_dev_t *dev, void *op, void *arg)
 {
-  vnet_dev_event_data_t *ed = vnet_dev_event_data_alloc (vm, dev);
-  *ed = (vnet_dev_event_data_t){ .event = VNET_DEV_EVENT_PERIODIC_STOP };
   vnet_dev_periodic_op_t *pop;
 
   pool_foreach (pop, dev->periodic_ops)
@@ -404,7 +438,11 @@ _vnet_dev_poll_remove (vlib_main_t *vm, vnet_dev_t *dev, void *op, void *arg)
       {
 	pool_put (dev->periodic_ops, pop);
 	if (pool_elts (dev->periodic_ops) == 0)
-	  vnet_dev_process_event_send (vm, dev, ed);
+	  {
+	    vnet_dev_event_data_t *ed = vnet_dev_event_data_alloc (vm, dev);
+	    ed->event = VNET_DEV_EVENT_PERIODIC_STOP;
+	    vnet_dev_process_event_send (vm, dev, ed);
+	  }
 	return 1;
       }
   return 0;
@@ -462,6 +500,8 @@ vnet_dev_rv_t
 vnet_dev_process_port_cfg_change_req (vlib_main_t *vm, vnet_dev_port_t *port,
 				      vnet_dev_port_cfg_change_req_t *pccr)
 {
+  if (port->recovery_running)
+    return VNET_DEV_ERR_ALREADY_IN_USE;
   vnet_dev_event_data_t *ed = vnet_dev_event_data_alloc (vm, port->dev);
   *ed = (vnet_dev_event_data_t) {
       .event = VNET_DEV_EVENT_PORT_CONFIG_CHANGE_REQ,
@@ -530,8 +570,9 @@ vnet_dev_process_call_port_op (vlib_main_t *vm, vnet_dev_port_t *port,
 			       vnet_dev_port_op_t *op)
 {
   vnet_dev_event_data_t *ed = vnet_dev_event_data_alloc (vm, port->dev);
-  *ed = (vnet_dev_event_data_t){
+  *ed = (vnet_dev_event_data_t) {
     .event = VNET_DEV_EVENT_CALL_PORT_OP,
+    .recovery = port->recovery_running,
     .call_port_op = { .op = op, .port = port },
   };
 

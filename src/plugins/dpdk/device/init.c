@@ -158,6 +158,7 @@ check_l3cache ()
 	  p = format (p, "%s/%s/%s%c", sys_cache_dir, dp->d_name, "level", 0);
 	  if ((err = clib_sysfs_read ((char *) p, "%d", &level_cache)))
 	    clib_error_free (err);
+	  vec_free (p);
 
 	  if (level_cache == 3)
 	    {
@@ -213,6 +214,20 @@ dpdk_find_startup_config (struct rte_eth_dev_info *di)
   return &dm->conf->default_devconf;
 }
 
+clib_error_t *
+dpdk_recover_rss (dpdk_device_t *xd, struct rte_eth_dev_info *info)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, xd->hw_if_index);
+  if (hw->rss_queues)
+    return dpdk_device_class.set_rss_queues_function (vnm, hw, hw->rss_queues);
+
+  dpdk_device_config_t *config = dpdk_find_startup_config (info);
+  if (config->rss_queues)
+    return vnet_hw_interface_set_rss_queues (vnm, hw, config->rss_queues);
+  return 0;
+}
+
 /*
  * Initialise the xstats counters for a device
  */
@@ -222,64 +237,52 @@ dpdk_counters_xstats_init (dpdk_device_t *xd)
   int len, ret, i;
   struct rte_eth_xstat_name *xstats_names = 0;
 
-  if (vec_len (xd->xstats_symlinks) > 0)
-    {
-      /* xstats already initialized. Reset counters */
-      vec_foreach_index (i, xd->xstats_symlinks)
-	{
-	  vlib_stats_remove_entry (xd->xstats_symlinks[i]);
-	}
-    }
-  else
-    {
-      xd->xstats_counters.stat_segment_name =
-	(char *) format (0, "/if/xstats/%d%c", xd->sw_if_index, 0);
-      xd->xstats_counters.counters = 0;
-    }
-
   len = rte_eth_xstats_get_names (xd->port_id, 0, 0);
   if (len < 0)
     {
-      dpdk_log_err ("[%u] rte_eth_xstats_get_names failed: %U. DPDK xstats "
-		    "not configured.",
-		    xd->port_id, format_dpdk_rte_err, len);
+      dpdk_log_err ("[%u] cannot count xstats: %U", xd->port_id, format_dpdk_rte_err, len);
       return;
     }
 
-  vlib_validate_simple_counter (&xd->xstats_counters, len);
-  vlib_zero_simple_counter (&xd->xstats_counters, len);
-
-  vec_validate (xstats_names, len - 1);
-  vec_validate (xd->xstats, len - 1);
-  vec_validate (xd->xstats_symlinks, len - 1);
-
-  ret = rte_eth_xstats_get_names (xd->port_id, xstats_names, len);
-  if (ret >= 0 && ret <= len)
+  if (len)
     {
-      vec_foreach_index (i, xstats_names)
+      vec_validate (xstats_names, len - 1);
+      ret = rte_eth_xstats_get_names (xd->port_id, xstats_names, len);
+      if (ret != len)
 	{
-	  /* Keep xstats separate from interface counters whose packet and byte
-	   * components are exported as suffixed metric names. */
-	  /* There is a bug in the ENA driver where the xstats names are not
-	   * unique. */
-	  xd->xstats_symlinks[i] =
-	    vlib_stats_add_symlink (xd->xstats_counters.stats_entry_index, i,
-				    "/interfaces/%U/xstats-%s%c", format_vnet_sw_if_index_name,
-				    vnet_get_main (), xd->sw_if_index, xstats_names[i].name, 0);
-	  if (xd->xstats_symlinks[i] == STAT_SEGMENT_INDEX_INVALID)
-	    {
-	      xd->xstats_symlinks[i] = vlib_stats_add_symlink (
-		xd->xstats_counters.stats_entry_index, i, "/interfaces/%U/xstats-%s_%d%c",
-		format_vnet_sw_if_index_name, vnet_get_main (), xd->sw_if_index,
-		xstats_names[i].name, i, 0);
-	    }
+	  dpdk_log_warn ("[%u] expected %d xstat names, received %d", xd->port_id, len, ret);
+	  vec_free (xstats_names);
+	  return;
 	}
     }
-  else
+
+  /* Keep the published mapping until a complete replacement is available. */
+  vec_foreach_index (i, xd->xstats_symlinks)
+    if (xd->xstats_symlinks[i] != STAT_SEGMENT_INDEX_INVALID)
+      vlib_stats_remove_entry (xd->xstats_symlinks[i]);
+  vec_reset_length (xd->xstats_symlinks);
+  vec_reset_length (xd->xstats);
+  if (!len)
+    return;
+
+  if (!xd->xstats_counters.stat_segment_name)
+    xd->xstats_counters.stat_segment_name =
+      (char *) format (0, "/if/xstats/%d%c", xd->sw_if_index, 0);
+  vlib_validate_simple_counter (&xd->xstats_counters, len - 1);
+  vec_validate (xd->xstats, len - 1);
+  vec_validate (xd->xstats_symlinks, len - 1);
+  vec_foreach_index (i, xstats_names)
     {
-      dpdk_log_err ("[%u] rte_eth_xstats_get_names failed: %U. DPDK xstats "
-		    "not configured.",
-		    xd->port_id, format_dpdk_rte_err, ret);
+      vlib_zero_simple_counter (&xd->xstats_counters, i);
+      xd->xstats_symlinks[i] = vlib_stats_add_symlink (
+	xd->xstats_counters.stats_entry_index, i, "/interfaces/%U/xstats-%s%c",
+	format_vnet_sw_if_index_name, vnet_get_main (), xd->sw_if_index, xstats_names[i].name, 0);
+      /* ENA may report duplicate names. */
+      if (xd->xstats_symlinks[i] == STAT_SEGMENT_INDEX_INVALID)
+	xd->xstats_symlinks[i] =
+	  vlib_stats_add_symlink (xd->xstats_counters.stats_entry_index, i,
+				  "/interfaces/%U/xstats-%s_%d%c", format_vnet_sw_if_index_name,
+				  vnet_get_main (), xd->sw_if_index, xstats_names[i].name, i, 0);
     }
   vec_free (xstats_names);
 }
@@ -685,16 +688,23 @@ dpdk_lib_init (dpdk_main_t * dm)
       /* rss queues should be configured after dpdk_device_setup() */
       if (devconf->rss_queues)
 	{
-	  if (vnet_hw_interface_set_rss_queues (vnet_get_main (), hi,
-						devconf->rss_queues))
-	    dpdk_log_warn ("[%u] Failed to set rss queues", port_id);
+	  clib_error_t *error = vnet_hw_interface_set_rss_queues (vnm, hi, devconf->rss_queues);
+	  if (error)
+	    {
+	      dpdk_log_warn ("[%u] Failed to set rss queues: %U", port_id, format_clib_error,
+			     error);
+	      clib_error_free (error);
+	    }
 	}
 
       dpdk_counters_xstats_init (xd);
     }
 
   for (int i = 0; i < vec_len (dm->devices); i++)
-    vnet_hw_if_update_runtime_data (vnm, dm->devices[i].hw_if_index);
+    {
+      vnet_hw_if_update_runtime_data (vnm, dm->devices[i].hw_if_index);
+      dpdk_watch_recovery (&dm->devices[i]);
+    }
 
   return 0;
 }
@@ -1644,7 +1654,12 @@ dpdk_update_link_state (dpdk_device_t * xd, f64 now)
   xd->time_last_link_update = now ? now : xd->time_last_link_update;
   clib_memset (&xd->link, 0, sizeof (xd->link));
   rv = rte_eth_link_get_nowait (xd->port_id, &xd->link);
-  ASSERT (rv == 0);
+  if (rv)
+    {
+      xd->link = prev_link;
+      dpdk_log_warn ("[%u] cannot read link state: %U", xd->port_id, format_dpdk_rte_err, rv);
+      return;
+    }
 
   if (LINK_STATE_ELOGS)
     {
@@ -1735,7 +1750,8 @@ dpdk_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
   f64 now = vlib_time_now (vm);
   vec_foreach (xd, dm->devices)
   {
-    dpdk_update_link_state (xd, now);
+    if (!dpdk_recovery_busy (xd))
+      dpdk_update_link_state (xd, now);
   }
 
   f64 timeout =
@@ -1755,6 +1771,8 @@ dpdk_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
 
       vec_foreach (xd, dm->devices)
       {
+	if (dpdk_recovery_busy (xd))
+	  continue;
 	f64 now = vlib_time_now (vm);
 	if ((now - xd->time_last_stats_update) >= dm->stat_poll_interval)
 	  dpdk_update_counters (xd, now);
@@ -1766,6 +1784,8 @@ dpdk_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
       now = vlib_time_now (vm);
       vec_foreach (xd, dm->devices)
 	{
+	  if (dpdk_recovery_busy (xd))
+	    continue;
 	  timeout = clib_min (timeout, xd->time_last_stats_update +
 					 dm->stat_poll_interval - now);
 	  timeout = clib_min (timeout, xd->time_last_link_update +

@@ -905,6 +905,8 @@ VNET_DEV_NODE_FN (oct_tx_node)
 {
   vnet_dev_tx_node_runtime_t *rt = vnet_dev_get_tx_node_runtime (node);
   vnet_dev_tx_queue_t *txq = rt->tx_queue;
+  if (vnet_dev_tx_isolated (vm, txq, frame))
+    return frame->n_vectors;
   oct_txq_t *ctq = vnet_dev_get_tx_queue_data (txq);
   vnet_dev_t *dev = txq->port->dev;
   oct_device_t *cd = vnet_dev_get_data (dev);
@@ -1016,6 +1018,8 @@ VNET_DEV_NODE_FN (oct_tx_tm_node)
 {
   vnet_dev_tx_node_runtime_t *rt = vnet_dev_get_tx_node_runtime (node);
   vnet_dev_tx_queue_t *txq = rt->tx_queue;
+  if (vnet_dev_tx_isolated (vm, txq, frame))
+    return frame->n_vectors;
   oct_txq_t *ctq = vnet_dev_get_tx_queue_data (txq);
   vnet_dev_t *dev = txq->port->dev;
   oct_device_t *cd = vnet_dev_get_data (dev);

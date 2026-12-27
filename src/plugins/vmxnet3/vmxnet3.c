@@ -11,6 +11,7 @@
 #include <vpp/app/version.h>
 #include <vnet/interface/rx_queue_funcs.h>
 #include <vnet/interface/tx_queue_funcs.h>
+#include <vnet/interface/recovery.h>
 #include <vmxnet3/vmxnet3.h>
 
 #define PCI_VENDOR_ID_VMWARE				0x15ad
@@ -135,9 +136,11 @@ static char *vmxnet3_tx_func_error_strings[] = {
 #undef _
 };
 
-VNET_DEVICE_CLASS (vmxnet3_device_class,) =
-{
+static const vnet_recovery_ops_t vmxnet3_recovery;
+
+VNET_DEVICE_CLASS (vmxnet3_device_class, ) = {
   .name = "VMXNET3 interface",
+  .recovery = &vmxnet3_recovery,
   .format_device = format_vmxnet3_device,
   .format_device_name = format_vmxnet3_device_name,
   .admin_up_down_function = vmxnet3_interface_admin_up_down,
@@ -272,6 +275,64 @@ vmxnet3_disable_interrupt (vmxnet3_device_t * vd)
   for (i = 0; i < vd->num_intrs; i++)
     vmxnet3_reg_write (vd, 0, VMXNET3_REG_IMR + i * 8, 1);
 }
+
+static int
+vmxnet3_interrupts_disabled (const vnet_recovery_target_t *target)
+{
+  vmxnet3_device_t *vd = pool_elt_at_index (vmxnet3_main.devices, target->dev_instance);
+  return (vd->flags & VMXNET3_DEVICE_F_INITIALIZED) &&
+	 (vd->driver_shared->interrupt.control & VMXNET3_IC_DISABLE_ALL);
+}
+
+static clib_error_t *
+vmxnet3_check_queues (const vnet_recovery_target_t *target)
+{
+  vmxnet3_device_t *vd = pool_elt_at_index (vmxnet3_main.devices, target->dev_instance);
+  if (!(vd->flags & VMXNET3_DEVICE_F_INITIALIZED) || !(vd->flags & VMXNET3_DEVICE_F_ADMIN_UP) ||
+      (vd->flags & VMXNET3_DEVICE_F_ERROR))
+    return clib_error_return (0, "VMXNET3 device unavailable");
+
+  vmxnet3_reg_write (vd, 1, VMXNET3_REG_CMD, VMXNET3_CMD_GET_LINK);
+  u32 link = vmxnet3_reg_read (vd, 1, VMXNET3_REG_CMD);
+  if (link == ~0u || !(link & 1))
+    return clib_error_return (0, "VMXNET3 link unavailable");
+
+  vmxnet3_reg_write (vd, 1, VMXNET3_REG_CMD, VMXNET3_CMD_GET_QUEUE_STATUS);
+  if (vmxnet3_reg_read (vd, 1, VMXNET3_REG_CMD))
+    return clib_error_return (0, "VMXNET3 queue status unavailable");
+  CLIB_MEMORY_BARRIER ();
+  vmxnet3_tx_queue *tx = VMXNET3_TX_START (vd);
+  vmxnet3_rx_queue *rx = VMXNET3_RX_START (vd);
+  for (u32 qid = 0; qid < vd->num_tx_queues; qid++)
+    if (tx[qid].status.stopped || tx[qid].status.error)
+      return clib_error_return (0, "VMXNET3 TX queue %u needs device reset", qid);
+  for (u32 qid = 0; qid < vd->num_rx_queues; qid++)
+    if (rx[qid].status.stopped || rx[qid].status.error)
+      return clib_error_return (0, "VMXNET3 RX queue %u needs device reset", qid);
+  return 0;
+}
+
+static clib_error_t *
+vmxnet3_rearm_queues (const vnet_recovery_target_t *target)
+{
+  vmxnet3_device_t *vd = pool_elt_at_index (vmxnet3_main.devices, target->dev_instance);
+  vmxnet3_disable_interrupt (vd);
+  vmxnet3_txq_t *queue;
+  vec_foreach (queue, vd->txqs)
+    vmxnet3_reg_write (vd, 0, queue->reg_txprod, queue->tx_ring.produce);
+  vmxnet3_enable_interrupt (vd);
+  if (vmxnet3_interrupts_disabled (target))
+    return clib_error_return (0, "VMXNET3 interrupts disabled");
+  return 0;
+}
+
+static const vnet_recovery_ops_t vmxnet3_recovery = {
+  .name = "vmxnet3-queue-notifications",
+  .fault = vmxnet3_interrupts_disabled,
+  .check = vmxnet3_check_queues,
+  .reset = vmxnet3_rearm_queues,
+  .verify = vmxnet3_check_queues,
+};
 
 static clib_error_t *
 vmxnet3_rxq_init (vlib_main_t * vm, vmxnet3_device_t * vd, u16 qid, u16 qsz)

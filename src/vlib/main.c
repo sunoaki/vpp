@@ -9,6 +9,7 @@
 #include <vppinfra/format.h>
 #include <vlib/vlib.h>
 #include <vlib/threads.h>
+#include <vlib/maintenance.h>
 #include <vlib/file.h>
 #include <vlib/stats/stats.h>
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
@@ -1543,6 +1544,10 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 
       if (!is_main)
 	vlib_worker_thread_barrier_check ();
+
+      if (PREDICT_FALSE (clib_atomic_load_acq_n (&vlib_maintenance_generation) !=
+			 __atomic_load_n (&vm->maintenance_generation, __ATOMIC_RELAXED)))
+	vlib_maintenance_apply (vm);
 
       if (PREDICT_FALSE (__atomic_load_n (&vm->handoff_queue_pending_bmp, __ATOMIC_RELAXED)))
 	handoff_queues_dequeue (vm);

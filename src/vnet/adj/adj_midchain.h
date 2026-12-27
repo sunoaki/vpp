@@ -158,4 +158,8 @@ __clib_export extern void adj_midchain_delegate_remove (adj_index_t ai);
 
 extern u8 adj_is_midchain (adj_index_t ai);
 
+/** Check or restore the existing forwarding edges of a point-to-point tunnel. */
+__clib_export clib_error_t *adj_midchain_recover (u32 sw_if_index, fib_node_index_t entry,
+                                                 u32 rewrite_len, int apply);
+
 #endif

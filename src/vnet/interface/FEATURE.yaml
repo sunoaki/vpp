@@ -1,0 +1,10 @@
+---
+name: Interface recovery
+maintainer: Dave Barach <vpp@barachs.net>
+description: Asynchronous recovery of interface runtime state
+state: development
+features:
+  - Per-interface driver and protocol capabilities
+  - Manual recovery and optional fault monitoring
+  - Bounded retries, cooldown and operation history
+properties: [API, CLI, STATS, MULTITHREAD]

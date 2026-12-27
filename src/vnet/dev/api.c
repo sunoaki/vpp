@@ -96,6 +96,7 @@ vnet_dev_api_attach (vlib_main_t *vm, vnet_dev_api_attach_args_t *args)
   if (!dev)
     {
       log_err (dev, "dev alloc failed for %s", args->device_id);
+      vec_free (dev_desc);
       rv = VNET_DEV_ERR_BUG;
       goto done;
     }
@@ -129,10 +130,7 @@ done:
     bus->ops.free_device_info (vm, bus_dev_info);
 
   if (rv != VNET_DEV_OK && dev)
-    {
-      vnet_dev_process_quit (vm, dev);
-      vnet_dev_free (vm, dev);
-    }
+    vnet_dev_process_quit (vm, dev);
   else if (dev)
     args->dev_index = dev->index;
 
@@ -147,7 +145,12 @@ vnet_dev_api_detach (vlib_main_t *vm, vnet_dev_api_detach_args_t *args)
   log_debug (dev, "detach");
 
   if (dev)
-    return vnet_dev_process_call_op_no_rv (vm, dev, vnet_dev_detach);
+    {
+      foreach_vnet_dev_port (port, dev)
+	if (port->recovery_running)
+	  return VNET_DEV_ERR_ALREADY_IN_USE;
+      return vnet_dev_process_call_op (vm, dev, vnet_dev_detach);
+    }
 
   return VNET_DEV_ERR_NOT_FOUND;
 }
@@ -161,6 +164,10 @@ vnet_dev_api_reset (vlib_main_t *vm, vnet_dev_api_reset_args_t *args)
 
   if (!dev)
     return VNET_DEV_ERR_NOT_FOUND;
+
+  foreach_vnet_dev_port (port, dev)
+    if (port->recovery_running)
+      return VNET_DEV_ERR_ALREADY_IN_USE;
 
   if (dev->ops.reset == 0)
     return VNET_DEV_ERR_NOT_SUPPORTED;
@@ -314,6 +321,9 @@ vnet_dev_api_port_add_sec_if (vlib_main_t *vm,
 	     "args '%v'",
 	     args->primary_sw_if_index, args->intf_name, args->args);
 
+  if (port->recovery_running)
+    return VNET_DEV_ERR_ALREADY_IN_USE;
+
   if (port->interfaces == 0)
     return VNET_DEV_ERR_PRIMARY_INTERFACE_MISSING;
 
@@ -342,6 +352,9 @@ vnet_dev_api_remove_port_if (vlib_main_t *vm,
   if (port == 0)
     return VNET_DEV_ERR_UNKNOWN_INTERFACE;
 
+  if (port->recovery_running)
+    return VNET_DEV_ERR_ALREADY_IN_USE;
+
   return vnet_dev_process_call_port_op (vm, port, vnet_dev_port_if_remove);
 }
 
@@ -349,34 +362,11 @@ vnet_dev_rv_t
 vnet_dev_api_port_del_sec_if (vlib_main_t *vm,
 			      vnet_dev_api_port_del_sec_if_args_t *args)
 {
-  vnet_dev_main_t *dm = &vnet_dev_main;
-  vnet_main_t *vnm = vnet_get_main ();
-  vnet_sw_interface_t *si, *sup_si;
-  vnet_hw_interface_t *hi;
-  vnet_dev_port_t *port;
-
-  si = vnet_get_sw_interface_or_null (vnm, args->sw_if_index);
-  if (!si)
+  vnet_dev_port_t *port = vnet_dev_secondary_port (args->sw_if_index);
+  if (!port)
     return VNET_DEV_ERR_UNKNOWN_INTERFACE;
-
-  if (si->sup_sw_if_index == si->sw_if_index)
-    return VNET_DEV_ERR_UNKNOWN_INTERFACE;
-
-  sup_si = vnet_get_sw_interface_or_null (vnm, si->sup_sw_if_index);
-  if (!sup_si)
-    return VNET_DEV_ERR_UNKNOWN_INTERFACE;
-
-  hi = vnet_get_hw_interface_or_null (vnm, sup_si->hw_if_index);
-  if (!hi)
-    return VNET_DEV_ERR_UNKNOWN_INTERFACE;
-
-  if (pool_is_free_index (dm->dev_instances, hi->dev_instance))
-    return VNET_DEV_ERR_UNKNOWN_INTERFACE;
-
-  port = vnet_dev_get_port_from_dev_instance (hi->dev_instance);
-
-  if (port->interfaces->primary_interface.hw_if_index != si->hw_if_index)
-    return VNET_DEV_ERR_UNKNOWN_INTERFACE;
+  if (port->recovery_running)
+    return VNET_DEV_ERR_ALREADY_IN_USE;
 
   return vnet_dev_process_call_port_op_with_ptr (
     vm, port, vnet_dev_port_del_sec_if,
@@ -406,6 +396,9 @@ vnet_dev_api_port_set_rss_config (vlib_main_t *vm, vnet_dev_api_port_set_rss_con
   port = vnet_dev_get_port_by_id (dev, args->port_id);
   if (!port)
     return VNET_DEV_ERR_UNKNOWN_DEVICE;
+
+  if (port->recovery_running)
+    return VNET_DEV_ERR_ALREADY_IN_USE;
 
   rv = vnet_dev_port_cfg_change_req_validate (vm, port, &req);
   if (rv != VNET_DEV_OK)

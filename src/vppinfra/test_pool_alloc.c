@@ -7,6 +7,30 @@
 /* can be a very large size */
 #define NELTS 1024
 
+static int
+test_empty_pointer_pool (void)
+{
+  u32 **pool = 0, **slot;
+  u32 value = 7;
+  u32 visits = 0;
+
+  pool_get (pool, slot);
+  *slot = &value;
+  pool_put (pool, slot);
+  pool_foreach_pointer (item, pool)
+    {
+      (void) item;
+      visits++;
+    }
+  pool_get (pool, slot);
+  *slot = &value;
+  pool_foreach_pointer (item, pool)
+    if (item == &value)
+      visits++;
+  pool_free (pool);
+  return visits != 1;
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -52,5 +76,6 @@ main (int argc, char *argv[])
   pool_validate (tp);
 
   pool_free (tp);
-  return 0;
+  vec_free (indices);
+  return test_empty_pointer_pool ();
 }

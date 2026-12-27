@@ -388,6 +388,63 @@ adj_nbr_midchain_stack (adj_index_t adj_index,
 			next);
 }
 
+typedef struct
+{
+  fib_node_index_t entry;
+  u32 rewrite_len;
+  int apply;
+  int found;
+  clib_error_t *error;
+} adj_midchain_recovery_t;
+
+static adj_walk_rc_t
+adj_midchain_recover_one (adj_index_t index, void *data)
+{
+  adj_midchain_recovery_t *ctx = data;
+  if (ctx->error)
+    return ADJ_WALK_RC_STOP;
+  ctx->found = 1;
+  ip_adjacency_t *adj = adj_get (index);
+  if (adj->lookup_next_index != IP_LOOKUP_NEXT_MIDCHAIN ||
+      adj->rewrite_header.data_bytes != ctx->rewrite_len ||
+      adj->sub_type.midchain.fei != ctx->entry ||
+      (adj->ia_flags & ADJ_FLAG_MIDCHAIN_LOOPED))
+    {
+      ctx->error = clib_error_return (0, "invalid tunnel adjacency %u", index);
+      return ADJ_WALK_RC_STOP;
+    }
+
+  const dpo_id_t *parent = fib_entry_contribute_ip_forwarding (ctx->entry);
+  if (parent->dpoi_type == DPO_LOAD_BALANCE)
+    {
+      const load_balance_t *balance = load_balance_get (parent->dpoi_index);
+      if (balance->lb_n_buckets == 1)
+        parent = load_balance_get_fwd_bucket (balance, 0);
+      else if (adj->ia_flags & ADJ_FLAG_MIDCHAIN_IP_STACK)
+        {
+          ctx->error = clib_error_return (0, "adjacency %u requires multipath selection", index);
+          return ADJ_WALK_RC_STOP;
+        }
+    }
+  ctx->error = dpo_recover_from_node (adj_nbr_midchain_get_tx_node (adj),
+                                      &adj->sub_type.midchain.next_dpo, parent, ctx->apply);
+  return ctx->error ? ADJ_WALK_RC_STOP : ADJ_WALK_RC_CONTINUE;
+}
+
+clib_error_t *
+adj_midchain_recover (u32 sw_if_index, fib_node_index_t entry, u32 rewrite_len, int apply)
+{
+  if (entry == FIB_NODE_INDEX_INVALID)
+    return clib_error_return (0, "interface %u has no tracked tunnel destination", sw_if_index);
+  adj_midchain_recovery_t ctx = { .entry = entry, .rewrite_len = rewrite_len, .apply = apply };
+  fib_protocol_t protocol;
+  FOR_EACH_FIB_IP_PROTOCOL (protocol)
+    adj_nbr_walk (sw_if_index, protocol, adj_midchain_recover_one, &ctx);
+  if (!ctx.found)
+    return clib_error_return (0, "interface %u has no tunnel adjacency", sw_if_index);
+  return ctx.error;
+}
+
 int
 adj_ndr_midchain_recursive_loop_detect (adj_index_t ai,
                                         fib_node_index_t **entry_indicies)

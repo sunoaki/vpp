@@ -342,6 +342,9 @@ typedef struct
 
   /* member is numa node */
   u8 is_local_numa;
+
+  /* Last forwarding decision, protected by the bond's active-member lock. */
+  u8 distributing;
 } member_if_t;
 
 typedef void (*lacp_enable_disable_func) (vlib_main_t * vm, bond_if_t * bif,
@@ -407,6 +410,7 @@ __clib_export extern bond_main_t bond_main;
 
 __clib_export void bond_disable_collecting_distributing (vlib_main_t *vm, member_if_t *mif);
 __clib_export void bond_enable_collecting_distributing (vlib_main_t *vm, member_if_t *mif);
+void bond_sort_members (bond_if_t *bif);
 u8 *format_bond_interface_name (u8 * s, va_list * args);
 
 void bond_set_intf_weight (vlib_main_t * vm,

@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+option version = "1.0.0";
+
+import "vnet/interface_types.api";
+
+define interface_recovery_request
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  string scope[16];
+  string protocol[64];
+};
+
+define interface_recovery_request_reply
+{
+  u32 context;
+  i32 retval;
+  u64 job_id;
+};
+
+autoreply define interface_recovery_set
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool enable;
+  u8 retries;
+  u32 cooldown;
+  u32 delays[3];
+};
+
+define interface_recovery_get
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+define interface_recovery_get_reply
+{
+  u32 context;
+  i32 retval;
+  bool enable;
+  u8 retries;
+  u32 cooldown;
+  u32 delays[3];
+  string status[512];
+};

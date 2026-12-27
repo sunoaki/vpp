@@ -40,6 +40,7 @@
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/devices/devices.h>
 #include <vnet/feature/feature.h>
+#include <vnet/interface/recovery.h>
 
 static vnet_device_class_t tuntap_dev_class;
 static vnet_hw_interface_class_t tuntap_interface_class;
@@ -145,6 +146,12 @@ tuntap_tx (vlib_main_t * vm, vlib_node_runtime_t * node, vlib_frame_t * frame)
   int i;
   clib_thread_index_t thread_index = vm->thread_index;
 
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (tm->hw_if_index)))
+    {
+      vlib_buffer_free (vm, buffers, n_packets);
+      return n_packets;
+    }
+
   for (i = 0; i < n_packets; i++)
     {
       struct iovec *iov;
@@ -233,6 +240,9 @@ tuntap_rx (vlib_main_t * vm, vlib_node_runtime_t * node, vlib_frame_t * frame)
   u32 bi;
   const uword buffer_size = vlib_buffer_get_default_data_size (vm);
   clib_thread_index_t thread_index = vm->thread_index;
+
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (tm->hw_if_index)))
+    return 0;
 
   /** Make sure we have some RX buffers. */
   {
@@ -968,7 +978,23 @@ tuntap_intfc_tx (vlib_main_t * vm,
   return n_buffers;
 }
 
-VNET_DEVICE_CLASS (tuntap_dev_class,static) = {
+static clib_error_t *
+tuntap_reset (const vnet_recovery_target_t *target)
+{
+  int nonblocking = 1;
+  if (ioctl (tuntap_main.dev_net_tun_fd, FIONBIO, &nonblocking) < 0)
+    return clib_error_return_unix (0, "restore tuntap nonblocking mode");
+  vlib_node_set_interrupt_pending (vlib_get_main (), tuntap_rx_node.index);
+  return 0;
+}
+
+static const vnet_recovery_ops_t tuntap_recovery = {
+  .name = "tuntap",
+  .reset = tuntap_reset,
+};
+
+VNET_DEVICE_CLASS (tuntap_dev_class, static) = {
+  .recovery = &tuntap_recovery,
   .name = "tuntap",
   .tx_function = tuntap_intfc_tx,
   .format_device_name = format_tuntap_interface_name,

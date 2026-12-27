@@ -29,7 +29,7 @@ endif
 
 # we prefer clang by default
 ifeq ($(CC),cc)
-  CC=clang
+  CC=$(if $(shell command -v clang-19),clang-19,clang)
 endif
 
 ifeq ($(strip $(SHELL)),)
@@ -120,14 +120,14 @@ DEB_DEPENDS += nasm libnuma-dev # for make-ext-deps
 LIBFFI=libffi6 # works on all but 20.04 and debian-testing
 ifeq ($(OS_VERSION_ID),26.04)
 	DEB_DEPENDS += libssl-dev
-	DEB_DEPENDS += llvm clang clang-format-19
+	DEB_DEPENDS += llvm-19-dev clang-19 clang-format-19
 	# overwrite clang-format version to run `make checkstyle` successfully
 	export CLANG_FORMAT_VER=19
 	LIBFFI=libffi8
 	DEB_DEPENDS += enchant-2  # for docs
 else ifeq ($(OS_VERSION_ID),24.04)
 	DEB_DEPENDS += libssl-dev
-	DEB_DEPENDS += llvm clang clang-format-19
+	DEB_DEPENDS += llvm-19-dev clang-19 clang-format-19
 	# overwrite clang-format version to run `make checkstyle` successfully
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to 15
 	export CLANG_FORMAT_VER=19
@@ -153,13 +153,13 @@ else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-11)
 	DEB_DEPENDS += clang clang-format-11
 else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-12)
 	DEB_DEPENDS += virtualenv
-	DEB_DEPENDS += clang-14 clang-format-19
+	DEB_DEPENDS += clang-19 clang-format-19 llvm-19-dev
 	# for extras/scripts/checkstyle.sh
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to -15
 	export CLANG_FORMAT_VER=19
 else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-13)
 	DEB_DEPENDS += virtualenv
-	DEB_DEPENDS += clang-19 clang-format-19
+	DEB_DEPENDS += clang-19 clang-format-19 llvm-19-dev
 	# for extras/scripts/checkstyle.sh
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to -15
 	export CLANG_FORMAT_VER=19
@@ -333,6 +333,7 @@ help:
 	@echo " wipe-release         - wipe all products of release build "
 	@echo " build                - build debug binaries"
 	@echo " build-release        - build release binaries"
+	@echo " livepatch <commit>   - sign current fixes for a target commit (LIVEPATCH_SIGNING_KEY)"
 	@echo " build-coverity       - build coverity artifacts"
 	@echo " build-gcov 		 - build gcov vpp only"
 	@echo " rebuild              - wipe and build debug binaries"
@@ -538,6 +539,22 @@ dist:
 .PHONY: build
 build: $(BR)/.deps.ok
 	$(call make,$(PLATFORM)_debug,$(addsuffix -install,$(TARGETS)))
+
+# Treat the second word only as a commit, never as another make recipe.
+ifneq ($(filter livepatch,$(MAKECMDGOALS)),)
+ifneq ($(firstword $(MAKECMDGOALS))-$(words $(MAKECMDGOALS)),livepatch-2)
+$(error usage: make livepatch <target-commit>)
+endif
+override LIVEPATCH_COMMIT := $(word 2,$(MAKECMDGOALS))
+ifneq ($(shell printf '%s\n' '$(subst ','"'"',$(LIVEPATCH_COMMIT))' | grep -Ex '[0-9a-fA-F]{4,64}'),$(LIVEPATCH_COMMIT))
+$(error livepatch expects a hexadecimal commit ID)
+endif
+.PHONY: livepatch $(LIVEPATCH_COMMIT)
+$(LIVEPATCH_COMMIT): livepatch
+	@:
+livepatch:
+	@src/tools/vpp-livepatch/vpp-livepatch version $(LIVEPATCH_COMMIT)
+endif
 
 .PHONY: wipedist
 wipedist:

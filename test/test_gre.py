@@ -642,6 +642,7 @@ class TestGRE(VppTestCase):
             [VppRoutePath(self.pg0.remote_ip4, self.pg0.sw_if_index)],
         )
         route_tun_dst.add_vpp_config()
+        gre_if.recover_driver()
 
         #
         # Send a packet stream that is routed into the tunnel

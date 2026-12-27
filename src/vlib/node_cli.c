@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <vlib/vlib.h>
+#include <vlib/livepatch/runtime.h>
 #include <vlib/threads.h>
 #include <vlib/stats/stats.h>
 #include <math.h>
@@ -962,6 +963,13 @@ set_node_fn(vlib_main_t * vm, unformat_input_t * input, vlib_cli_command_t * cmd
       goto done;
     }
 
+#if VPP_ENABLE_LIVEPATCH
+  if (vlib_patch_owns_node (node_index))
+    {
+      err = clib_error_return (0, "node is owned by a live patch");
+      goto done;
+    }
+#endif
   if (vlib_node_set_march_variant (vm, node_index, march_variant))
     {
       vlib_node_fn_variant_t *v;

@@ -52,6 +52,7 @@ bond_disable_collecting_distributing (vlib_main_t * vm, member_if_t * mif)
 
   bif = bond_get_bond_if_by_dev_instance (mif->bif_dev_instance);
   clib_spinlock_lock_if_init (&bif->lockp);
+  mif->distributing = 0;
   vec_foreach_index (i, bif->active_members)
   {
     p = *vec_elt_at_index (bif->active_members, i);
@@ -171,8 +172,8 @@ bond_member_sort (void *a1, void *a2)
   return 0;
 }
 
-static void
-bond_sort_members (bond_if_t * bif)
+void
+bond_sort_members (bond_if_t *bif)
 {
   bond_main_t *bm = &bond_main;
   u32 old_active = bif->active_members[0];
@@ -197,6 +198,7 @@ bond_enable_collecting_distributing (vlib_main_t * vm, member_if_t * mif)
 
   bif = bond_get_bond_if_by_dev_instance (mif->bif_dev_instance);
   clib_spinlock_lock_if_init (&bif->lockp);
+  mif->distributing = 1;
   vec_foreach_index (i, bif->active_members)
   {
     p = *vec_elt_at_index (bif->active_members, i);

@@ -365,6 +365,7 @@ void vhost_user_set_operation_mode (vhost_user_intf_t *vui,
 
 extern vlib_node_registration_t vhost_user_send_interrupt_node;
 extern vnet_device_class_t vhost_user_device_class;
+extern const struct vnet_recovery_ops vhost_user_recovery;
 extern vlib_node_registration_t vhost_user_input_node;
 extern vhost_user_main_t vhost_user_main;
 

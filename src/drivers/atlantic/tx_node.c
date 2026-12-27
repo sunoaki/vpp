@@ -122,6 +122,8 @@ VNET_DEV_NODE_FN (atl_tx_node)
 {
   vnet_dev_tx_node_runtime_t *rt = vnet_dev_get_tx_node_runtime (node);
   vnet_dev_tx_queue_t *txq = rt->tx_queue;
+  if (vnet_dev_tx_isolated (vm, txq, frame))
+    return frame->n_vectors;
   vnet_dev_t *dev = txq->port->dev;
   atl_txq_t *aq = vnet_dev_get_tx_queue_data (txq);
   u32 *from = vlib_frame_vector_args (frame);

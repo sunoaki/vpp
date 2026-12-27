@@ -100,11 +100,12 @@ VNET_DEVICE_CLASS_TX_FN (vmxnet3_device_class) (vlib_main_t * vm,
   vnet_hw_if_tx_frame_t *tf = vlib_frame_scalar_args (frame);
   u16 qid = tf->queue_id, produce;
 
-  if (PREDICT_FALSE (!(vd->flags & VMXNET3_DEVICE_F_LINK_UP)))
+  int isolated = vnet_hw_if_is_recovering (vd->hw_if_index);
+  if (PREDICT_FALSE (isolated || !(vd->flags & VMXNET3_DEVICE_F_LINK_UP)))
     {
       vlib_buffer_free (vm, buffers, n_left);
-      vlib_error_count (vm, node->node_index, VMXNET3_TX_ERROR_LINK_DOWN,
-			n_left);
+      vlib_error_count (vm, node->node_index,
+			isolated ? VMXNET3_TX_ERROR_ISOLATED : VMXNET3_TX_ERROR_LINK_DOWN, n_left);
       return (0);
     }
 

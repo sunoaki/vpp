@@ -16,6 +16,7 @@
 #include <vppinfra/bitmap.h>
 #include <vppinfra/unix.h>
 #include <vlib/vlib.h>
+#include <vlib/livepatch/runtime.h>
 
 #include <vlib/threads.h>
 
@@ -1084,6 +1085,9 @@ vlib_worker_thread_node_refork (void)
   nm_clone->processes = vec_dup_aligned (nm->processes,
 					 CLIB_CACHE_LINE_BYTES);
   nm_clone->node_by_error = nm->node_by_error;
+#if VPP_ENABLE_LIVEPATCH
+  vlib_patch_restore_nodes (vm_clone);
+#endif
 }
 
 void

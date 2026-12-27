@@ -299,6 +299,16 @@ VNET_DEVICE_CLASS_TX_FN (dpdk_device_class) (vlib_main_t * vm,
 
   ASSERT (n_packets <= VLIB_FRAME_SIZE);
 
+  if (PREDICT_FALSE (clib_atomic_load_acq_n (&xd->recovery_isolated)))
+    {
+      vlib_buffer_free (vm, vlib_frame_vector_args (f), n_packets);
+      vlib_error_count (vm, node->node_index, DPDK_TX_FUNC_ERROR_PKT_DROP, n_packets);
+      vlib_increment_simple_counter (
+	&vnet_get_main ()->interface_main.sw_if_counters[VNET_INTERFACE_COUNTER_TX_ERROR],
+	thread_index, xd->sw_if_index, n_packets);
+      return 0;
+    }
+
   /* calculate rte_mbuf pointers out of buffer indices */
   vlib_get_buffers_with_offset (vm, vlib_frame_vector_args (f),
 				(void **) ptd->mbufs, n_packets,
@@ -509,6 +519,8 @@ dpdk_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index, u32 flags)
   dpdk_main_t *dm = &dpdk_main;
   dpdk_device_t *xd = vec_elt_at_index (dm->devices, hif->dev_instance);
 
+  if (dpdk_recovery_busy (xd))
+    return clib_error_return (0, "interface isolated for recovery");
   if (xd->flags & DPDK_DEVICE_FLAG_PMD_INIT_FAIL)
     return clib_error_return (0, "Interface not initialized");
 
@@ -527,9 +539,9 @@ dpdk_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index, u32 flags)
     }
   else
     {
+      if (dpdk_device_stop (xd))
+	return clib_error_return (0, "%U", format_dpdk_device_errors, xd);
       vnet_hw_interface_set_flags (vnm, xd->hw_if_index, 0);
-      if ((xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP) != 0)
-	dpdk_device_stop (xd);
       xd->flags &= ~DPDK_DEVICE_FLAG_ADMIN_UP;
     }
 
@@ -628,107 +640,48 @@ dpdk_interface_set_rss_queues (struct vnet_main_t *vnm,
 			       struct vnet_hw_interface_t *hi,
 			       clib_bitmap_t * bitmap)
 {
-  dpdk_main_t *xm = &dpdk_main;
-  u32 hw_if_index = hi->hw_if_index;
-  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, hw_if_index);
-  dpdk_device_t *xd = vec_elt_at_index (xm->devices, hw->dev_instance);
-  clib_error_t *err = 0;
-  struct rte_eth_rss_reta_entry64 *reta_conf = NULL;
-  struct rte_eth_dev_info dev_info;
-  u16 *reta = NULL;
-  u16 *valid_queue = NULL;
-  u16 valid_queue_count = 0;
-  uint32_t i, j;
-  uint32_t ret;
-  int __clib_unused rv;
+  dpdk_device_t *xd = vec_elt_at_index (dpdk_main.devices, hi->dev_instance);
+  struct rte_eth_dev_info info;
+  int rv = rte_eth_dev_info_get (xd->port_id, &info);
+  if (rv)
+    return clib_error_return (0, "cannot read port %u RSS information: %U", xd->port_id,
+			      format_dpdk_rte_err, rv);
 
-  rv = rte_eth_dev_info_get (xd->port_id, &dev_info);
-  ASSERT (rv == 0);
+  uword count = clib_bitmap_count_set_bits (bitmap);
+  if (!count)
+    return clib_error_return (0, "must assign at least one valid rss queue");
+  if (count > info.nb_rx_queues || count > info.reta_size)
+    return clib_error_return (0, "too many rss queues for port %u", xd->port_id);
 
-  /* parameter check */
-  if (clib_bitmap_count_set_bits (bitmap) == 0)
+  u16 *queues = 0;
+  uword queue;
+  clib_bitmap_foreach (queue, bitmap)
     {
-      err = clib_error_return (0, "must assign at least one valid rss queue");
-      goto done;
+      if (queue >= info.nb_rx_queues)
+	{
+	  vec_free (queues);
+	  return clib_error_return (0, "illegal queue number");
+	}
+      vec_add1 (queues, queue);
     }
 
-  if (clib_bitmap_count_set_bits (bitmap) > dev_info.nb_rx_queues)
+  /* Some drivers expose fewer entries than a complete RETA group. */
+  struct rte_eth_rss_reta_entry64 *groups = 0;
+  vec_validate (groups, (info.reta_size - 1) / RTE_ETH_RETA_GROUP_SIZE);
+  for (u32 index = 0; index < info.reta_size; index++)
     {
-      err = clib_error_return (0, "too many rss queues");
-      goto done;
+      struct rte_eth_rss_reta_entry64 *group = &groups[index / RTE_ETH_RETA_GROUP_SIZE];
+      u32 offset = index % RTE_ETH_RETA_GROUP_SIZE;
+      group->mask |= UINT64_C (1) << offset;
+      group->reta[offset] = queues[index % count];
     }
 
-  /* new RETA */
-  reta = clib_mem_alloc (dev_info.reta_size * sizeof (*reta));
-  if (reta == NULL)
-    {
-      err = clib_error_return (0, "clib_mem_alloc failed");
-      goto done;
-    }
-
-  clib_memset (reta, 0, dev_info.reta_size * sizeof (*reta));
-
-  valid_queue_count = 0;
-  clib_bitmap_foreach (i, bitmap)  {
-    if (i >= dev_info.nb_rx_queues)
-      {
-        err = clib_error_return (0, "illegal queue number");
-        goto done;
-      }
-    reta[valid_queue_count++] = i;
-  }
-
-  /* check valid_queue_count not zero, make coverity happy */
-  if (valid_queue_count == 0)
-    {
-      err = clib_error_return (0, "must assign at least one valid rss queue");
-      goto done;
-    }
-
-  valid_queue = reta;
-  for (i = valid_queue_count, j = 0; i < dev_info.reta_size; i++, j++)
-    {
-      j = j % valid_queue_count;
-      reta[i] = valid_queue[j];
-    }
-
-  /* update reta table */
-  reta_conf = (struct rte_eth_rss_reta_entry64 *) clib_mem_alloc (
-    dev_info.reta_size / RTE_ETH_RETA_GROUP_SIZE * sizeof (*reta_conf));
-  if (reta_conf == NULL)
-    {
-      err = clib_error_return (0, "clib_mem_alloc failed");
-      goto done;
-    }
-
-  clib_memset (reta_conf, 0,
-	       dev_info.reta_size / RTE_ETH_RETA_GROUP_SIZE *
-		 sizeof (*reta_conf));
-
-  for (i = 0; i < dev_info.reta_size; i++)
-    {
-      uint32_t reta_id = i / RTE_ETH_RETA_GROUP_SIZE;
-      uint32_t reta_pos = i % RTE_ETH_RETA_GROUP_SIZE;
-
-      reta_conf[reta_id].mask = UINT64_MAX;
-      reta_conf[reta_id].reta[reta_pos] = reta[i];
-    }
-
-  ret =
-    rte_eth_dev_rss_reta_update (xd->port_id, reta_conf, dev_info.reta_size);
-  if (ret)
-    {
-      err = clib_error_return (0, "rte_eth_dev_rss_reta_update: %U", format_dpdk_rte_err, ret);
-      goto done;
-    }
-
-done:
-  if (reta)
-    clib_mem_free (reta);
-  if (reta_conf)
-    clib_mem_free (reta_conf);
-
-  return err;
+  rv = rte_eth_dev_rss_reta_update (xd->port_id, groups, info.reta_size);
+  vec_free (groups);
+  vec_free (queues);
+  if (rv)
+    return clib_error_return (0, "rte_eth_dev_rss_reta_update: %U", format_dpdk_rte_err, rv);
+  return 0;
 }
 
 static clib_error_t *
@@ -742,6 +695,8 @@ dpdk_interface_rx_mode_change (vnet_main_t *vnm, u32 hw_if_index, u32 qid,
   dpdk_rx_queue_t *rxq;
   clib_file_t *f;
   int rv = 0;
+  if (dpdk_recovery_busy (xd))
+    return clib_error_return (0, "port recovery in progress");
   if (!(xd->flags & DPDK_DEVICE_FLAG_INT_SUPPORTED))
     return clib_error_return (0, "unsupported op (is the interface up?)", rv);
   if (mode == VNET_HW_IF_RX_MODE_POLLING &&
@@ -770,6 +725,7 @@ dpdk_interface_rx_mode_change (vnet_main_t *vnm, u32 hw_if_index, u32 qid,
 
 VNET_DEVICE_CLASS (dpdk_device_class) = {
   .name = "dpdk",
+  .recovery = &dpdk_recovery,
   .tx_function_n_errors = DPDK_TX_FUNC_N_ERROR,
   .tx_function_error_strings = dpdk_tx_func_error_strings,
   .format_device_name = format_dpdk_device_name,

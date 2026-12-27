@@ -1369,6 +1369,8 @@ VLIB_NODE_FN (memif_input_node) (vlib_main_t * vm,
       memif_if_t *mif;
       u32 qid;
       mif = vec_elt_at_index (mm->interfaces, pv[i].dev_instance);
+      if (PREDICT_FALSE (vnet_hw_if_is_recovering (mif->hw_if_index)))
+	continue;
       qid = pv[i].queue_id;
       if ((mif->flags & MEMIF_IF_FLAG_ADMIN_UP) &&
 	  (mif->flags & MEMIF_IF_FLAG_CONNECTED))

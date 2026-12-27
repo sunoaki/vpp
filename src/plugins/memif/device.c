@@ -15,9 +15,10 @@
 #include <memif/memif.h>
 #include <memif/private.h>
 
-#define foreach_memif_tx_func_error                                           \
-  _ (NO_FREE_SLOTS, no_free_slots, ERROR, "no free tx slots")                 \
-  _ (ROLLBACK, rollback, ERROR, "no enough space in tx buffers")              \
+#define foreach_memif_tx_func_error                                                                \
+  _ (RECOVERING, recovering, ERROR, "interface recovering")                                        \
+  _ (NO_FREE_SLOTS, no_free_slots, ERROR, "no free tx slots")                                      \
+  _ (ROLLBACK, rollback, ERROR, "no enough space in tx buffers")                                   \
   _ (BAD_RING, bad_ring, ERROR, "invalid ring metadata")
 
 typedef enum
@@ -692,6 +693,13 @@ VNET_DEVICE_CLASS_TX_FN (memif_device_class) (vlib_main_t * vm,
 						   thread_index);
   uword n_left;
 
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (mif->hw_if_index)))
+    {
+      vlib_error_count (vm, node->node_index, MEMIF_TX_ERROR_RECOVERING, frame->n_vectors);
+      vlib_buffer_free (vm, vlib_frame_vector_args (frame), frame->n_vectors);
+      return 0;
+    }
+
   ASSERT (vec_len (mif->tx_queues) > qid);
   mq = vec_elt_at_index (mif->tx_queues, qid);
 
@@ -808,6 +816,7 @@ memif_interface_rx_mode_change (vnet_main_t * vnm, u32 hw_if_index, u32 qid,
 
 VNET_DEVICE_CLASS (memif_device_class) = {
   .name = "memif",
+  .recovery = &memif_recovery,
   .format_device_name = format_memif_device_name,
   .format_device = format_memif_device,
   .format_tx_trace = format_memif_tx_trace,

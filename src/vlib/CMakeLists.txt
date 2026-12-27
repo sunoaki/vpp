@@ -86,6 +86,11 @@ else()
   message(WARNING "libiberty not found - stack trace demangle disabled")
 endif()
 
+if(VPP_ENABLE_LIVEPATCH)
+  list(APPEND VLIB_LIBS OpenSSL::Crypto)
+  list(APPEND PLATFORM_SOURCES livepatch/loader.c livepatch/runtime.c)
+endif()
+
 add_vpp_library(vlib
   SOURCES
   buffer.c
@@ -102,6 +107,7 @@ add_vpp_library(vlib
   init.c
   log.c
   main.c
+  maintenance.c
   node.c
   node_cli.c
   node_format.c
@@ -157,6 +163,9 @@ add_vpp_library(vlib
   init.h
   log.h
   main.h
+  maintenance.h
+  livepatch/patch.h
+  livepatch/runtime.h
   node_funcs.h
   node.h
   pci/pci_config.h

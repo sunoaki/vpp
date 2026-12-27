@@ -199,18 +199,19 @@ jobs:
               (evidence / "source.json").write_text(json.dumps(provenance, indent=2) + "\n")
               require("style-final", ["env", "CHECKSTYLE_COMMIT=" + comparison,
                                        "extras/scripts/checkstyle.sh"])
-              require("compiler", ["clang", "--version"])
+              require("compiler", ["clang-19", "--version"])
+              tests = ["test_heap", "test_vec", "test_pool_alloc"]
               require("configure", ["cmake", "-S", "src", "-B", str(build), "-G", "Ninja",
-                                    "-DCMAKE_C_COMPILER=clang", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                                    "-DCMAKE_C_COMPILER=clang-19", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
                                     "-DCMAKE_BUILD_TYPE=" + os.environ["BUILD_TYPE"],
-                                    "-DVPP_BUILD_VPPINFRA_TESTS=ON", "-DVPP_TESTS=test_heap,test_vec",
+                                    "-DVPP_BUILD_VPPINFRA_TESTS=ON", "-DVPP_TESTS=" + ",".join(tests),
                                     "-DVPP_PLUGINS=none", "-DVPP_DRIVERS=none",
                                     "-DVPP_CRYPTO_ENGINES=none", "-DVPP_TOOLS=none",
                                     "-DVPP_ENABLE_SANITIZE_ADDR=" + os.environ["ENABLE_ASAN"]])
-              require("build", ["cmake", "--build", str(build), "--target", "test_heap", "test_vec",
+              require("build", ["cmake", "--build", str(build), "--target", *tests,
                                 "--parallel", "2", "--verbose"])
               binaries = []
-              for path in [build / "bin/test_heap", build / "bin/test_vec",
+              for path in [*(build / "bin" / name for name in tests),
                            *sorted((build / "lib").rglob("libvppinfra.so*"))]:
                   binaries.append({"path": str(path), "resolved": str(path.resolve(strict=True)),
                                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
@@ -227,6 +228,7 @@ jobs:
                                              "iter", "0", "verbose", "0"]) and passed
               passed = run("vec-stress", ["timeout", "300", str(build / "bin/test_vec"),
                                           "iter", "1000", "seed", "1", "verbose", "0"]) and passed
+              passed = run("pool-alloc", ["timeout", "300", str(build / "bin/test_pool_alloc")]) and passed
               heap_marker = b"heap duplication tests passed"
               for name in ("heap-preflight", "heap-stress", "heap-aligned"):
                   passed = heap_marker in (evidence / (name + ".log")).read_bytes() and passed

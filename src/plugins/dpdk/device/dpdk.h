@@ -227,6 +227,9 @@ typedef struct
   /* DPDK device port number */
   dpdk_portid_t port_id;
   i8 cpu_socket;
+  u8 recovery_isolated;
+  u8 recovery_retryable;
+  u8 port_started;
 
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
 
@@ -421,7 +424,7 @@ typedef struct
 
 void dpdk_device_setup (dpdk_device_t * xd);
 void dpdk_device_start (dpdk_device_t * xd);
-void dpdk_device_stop (dpdk_device_t * xd);
+int dpdk_device_stop (dpdk_device_t *xd);
 int dpdk_port_state_callback (dpdk_portid_t port_id,
 			      enum rte_eth_event_type type,
 			      void *param, void *ret_param);

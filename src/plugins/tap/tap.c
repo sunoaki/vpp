@@ -20,6 +20,7 @@
 #include <vlib/vlib.h>
 #include <vlib/file.h>
 #include <vppinfra/linux/netns.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/devices/netlink.h>
 #include <vnet/interface/rx_queue_funcs.h>
 #include <vnet/interface/tx_queue_funcs.h>
@@ -1432,7 +1433,51 @@ static char *tap_tx_func_error_strings[] = {
 #undef _
 };
 
+static clib_error_t *
+tap_rebind_queue (tap_if_t *tif, u32 pair, int tx)
+{
+  int fd = tif->vhost_fds[pair];
+  vhost_vring_file_t file = { .index = tx, .fd = -1 };
+  if (ioctl (fd, VHOST_NET_SET_BACKEND, &file) < 0)
+    return clib_error_return_unix (0, "detach tap queue %u direction %d", pair, tx);
+  if (!tx)
+    {
+      file.fd = tif->rx_queues[pair].call_fd;
+      if (ioctl (fd, VHOST_SET_VRING_CALL, &file) < 0)
+	return clib_error_return_unix (0, "restore tap call fd %u", pair);
+    }
+  file.fd = tx ? tif->tx_queues[pair].kick_fd : tif->rx_queues[pair].kick_fd;
+  if (ioctl (fd, VHOST_SET_VRING_KICK, &file) < 0)
+    return clib_error_return_unix (0, "restore tap kick fd %u", pair);
+  file.fd = tif->tap_fds[pair % vec_len (tif->rx_queues)];
+  if (ioctl (fd, VHOST_NET_SET_BACKEND, &file) < 0)
+    return clib_error_return_unix (0, "restore tap backend %u", pair);
+  return 0;
+}
+
+static clib_error_t *
+tap_recover (const vnet_recovery_target_t *target)
+{
+  tap_if_t *tif = pool_elt_at_index (tap_main.interfaces, target->dev_instance);
+  for (u32 pair = 0; pair < vec_len (tif->vhost_fds); pair++)
+    {
+      clib_error_t *error;
+      if (pair < vec_len (tif->rx_queues) && (error = tap_rebind_queue (tif, pair, 0)))
+	return error;
+      if (pair < vec_len (tif->tx_queues) && (error = tap_rebind_queue (tif, pair, 1)))
+	return error;
+    }
+  tap_template_update (tif);
+  return 0;
+}
+
+static const vnet_recovery_ops_t tap_recovery = {
+  .name = "tap",
+  .reset = tap_recover,
+};
+
 VNET_DEVICE_CLASS (tap_device_class) = {
+  .recovery = &tap_recovery,
   .name = "tap",
   .format_device_name = format_tx_node_name,
   .format_device = format_tap_device,

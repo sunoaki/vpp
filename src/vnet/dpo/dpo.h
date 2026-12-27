@@ -344,6 +344,10 @@ __clib_export extern void dpo_stack_from_node(u32 child_node,
                                 dpo_id_t *dpo,
                                 const dpo_id_t *parent);
 
+/** Check or restore an existing edge without changing the parent or the graph. */
+__clib_export clib_error_t *dpo_recover_from_node (u32 child_node, dpo_id_t *dpo,
+                                                 const dpo_id_t *parent, int apply);
+
 /**
  * Get a uRPF interface for the DPO
  *
