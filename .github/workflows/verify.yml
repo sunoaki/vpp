@@ -1320,8 +1320,10 @@ jobs:
           set -euo pipefail
           run_maintenance_suites() {
             local workers=$1 suites=$2 log="$RUNNER_TEMP/maintenance-$1.log"
+            # Reuse the verified image. Reconfiguring after the Python install
+            # would generate another build ID for the worker run.
             make UNATTENDED=yes TEST_JOBS=1 RETRIES=0 USE_SMT=yes \
-              VPP_WORKER_COUNT="$workers" TEST="$suites" test-debug 2>&1 | tee "$log"
+              VPP_WORKER_COUNT="$workers" TEST="$suites" retest-debug 2>&1 | tee "$log"
             python3 - "$log" "$suites" <<'PY'
           import ast
           import re

@@ -9,6 +9,7 @@ from asfframework import VppTestRunner
 from config import config
 from framework import VppTestCase
 from vpp_bond_interface import VppBondInterface
+from vpp_lo_interface import VppLoInterface
 from vpp_papi import VppEnum
 
 
@@ -17,7 +18,7 @@ class TestInterfaceRecovery(VppTestCase):
 
     def setUp(self):
         super().setUp()
-        self.loop = self.create_loopback_interfaces(1)[0]
+        self.loop = VppLoInterface(self)
         self.loop.admin_up()
 
     def tearDown(self):
@@ -66,7 +67,7 @@ class TestInterfaceRecovery(VppTestCase):
         self.assertIn(name, self.vapi.cli("show interface recovery capabilities"))
         self.loop.admin_down()
         self.loop.remove_vpp_config()
-        self.loop = self.create_loopback_interfaces(1)[0]
+        self.loop = VppLoInterface(self)
         self.assertEqual(self.policy().cooldown, 60)
 
     def test_full(self):
@@ -104,7 +105,7 @@ class TestInterfaceRecovery(VppTestCase):
         first = self.vapi.interface_recovery_request(sw_if_index=self.loop.sw_if_index)
         expected = f"job {first.job_id} api full done verified"
         self.wait_status(expected)
-        other = self.create_loopback_interfaces(1)[0]
+        other = VppLoInterface(self)
         self.addCleanup(other.remove_vpp_config)
         for _ in range(256):
             job = self.vapi.interface_recovery_request(sw_if_index=other.sw_if_index)
@@ -139,7 +140,7 @@ class TestInterfaceRecovery(VppTestCase):
 
     def test_bond(self):
         """A bond refresh retains its active member and an independent interface."""
-        other = self.create_loopback_interfaces(1)[0]
+        other = VppLoInterface(self)
         self.addCleanup(other.remove_vpp_config)
         other.admin_up()
         bond = VppBondInterface(
@@ -196,7 +197,7 @@ class TestInterfaceRecovery(VppTestCase):
     def test_last_member(self):
         """A fault on the last active member waits for another live member."""
         name = self.loop.name
-        other = self.create_loopback_interfaces(1)[0]
+        other = VppLoInterface(self)
         self.addCleanup(other.remove_vpp_config)
         other.admin_up()
         bond = VppBondInterface(

@@ -127,7 +127,14 @@ class TestLivepatch(VppTestCase):
         """Package an uncommitted correction for a real commit and roll it back."""
         commit = (BUILD_ID.parent / "livepatch-commit").read_text().strip()
         with tempfile.TemporaryDirectory() as directory:
-            run("git", "clone", "--local", "--no-checkout", SOURCE.parent, directory)
+            run(
+                "git",
+                "clone",
+                "--no-hardlinks",
+                "--no-checkout",
+                SOURCE.parent,
+                directory,
+            )
             run("git", "-C", directory, "checkout", "--detach", commit)
             probe = Path(directory) / "src/plugins/unittest/recovery_test.c"
             original = probe.read_text()
