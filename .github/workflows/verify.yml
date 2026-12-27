@@ -2497,7 +2497,12 @@ jobs:
             harness_log="${RUNNER_TEMP}/suite-harness.log"
             exec {capture_fd}> >(tee --output-error=warn "${harness_log}")
             capture_pid=$!
-            make UNATTENDED=yes TEST_JOBS=auto RETRIES=2 TEST="${suite}" test-debug \
+            # The entire VXLAN-GPE class, including tunnel recovery, is extended.
+            suite_args=()
+            if [ "${suite}" = vxlan_gpe ]; then
+              suite_args+=(EXTENDED_TESTS=yes)
+            fi
+            make UNATTENDED=yes TEST_JOBS=auto RETRIES=2 TEST="${suite}" "${suite_args[@]}" test-debug \
               >&"${capture_fd}" 2>&1 &
             suite_pid=$!
             exec {capture_fd}>&-
