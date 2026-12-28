@@ -23,6 +23,7 @@
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/interface/rx_queue_funcs.h>
 #include <vnet/interface/tx_queue_funcs.h>
+#include <vnet/interface/recovery.h>
 #include "af_xdp.h"
 
 #ifndef XDP_UMEM_MIN_CHUNK_SIZE
@@ -1140,8 +1141,64 @@ af_xdp_clear (u32 dev_instance)
   clib_error_free (ad->error);
 }
 
+static int
+af_xdp_queue_fault (const vnet_recovery_target_t *target)
+{
+  af_xdp_device_t *ad = pool_elt_at_index (af_xdp_main.devices, target->dev_instance);
+  return clib_atomic_load_acq_n (&ad->error) != 0;
+}
+
+static clib_error_t *
+af_xdp_check_sockets (const vnet_recovery_target_t *target)
+{
+  af_xdp_device_t *ad = pool_elt_at_index (af_xdp_main.devices, target->dev_instance);
+  if (!(ad->flags & AF_XDP_DEVICE_F_ADMIN_UP) || (ad->flags & AF_XDP_DEVICE_F_ERROR))
+    return clib_error_return (0, "AF_XDP device unavailable");
+
+  for (u32 qid = 0; qid < vec_len (ad->xsk); qid++)
+    {
+      struct xdp_options options;
+      socklen_t length = sizeof (options);
+      int fd = xsk_socket__fd (ad->xsk[qid]);
+      if (getsockopt (fd, SOL_XDP, XDP_OPTIONS, &options, &length))
+	return clib_error_return_unix (0, "AF_XDP queue %u XDP_OPTIONS", qid);
+    }
+  return 0;
+}
+
+static clib_error_t *
+af_xdp_recover_queues (const vnet_recovery_target_t *target)
+{
+  af_xdp_device_t *ad = pool_elt_at_index (af_xdp_main.devices, target->dev_instance);
+  for (u32 qid = 0; qid < ad->txq_num; qid++)
+    {
+      af_xdp_txq_t *queue = &ad->txqs[qid];
+      const struct msghdr message = {};
+      if (xsk_ring_prod__needs_wakeup (&queue->tx) &&
+	  sendmsg (queue->xsk_fd, &message, MSG_DONTWAIT) < 0)
+	return clib_error_return_unix (0, "AF_XDP TX wakeup queue %u", qid);
+    }
+  clib_error_free (ad->error);
+  af_xdp_device_input_reset (ad);
+  int ready = af_xdp_device_input_refill (ad);
+  if (ad->error)
+    return clib_error_return (0, "AF_XDP RX refill failed: %U", format_clib_error, ad->error);
+  if (!ready)
+    return clib_error_return (0, "AF_XDP RX buffer allocation failed");
+  return 0;
+}
+
+static const vnet_recovery_ops_t af_xdp_recovery = {
+  .name = "af-xdp-queue-wakeup",
+  .fault = af_xdp_queue_fault,
+  .check = af_xdp_check_sockets,
+  .reset = af_xdp_recover_queues,
+  .verify = af_xdp_check_sockets,
+};
+
 VNET_DEVICE_CLASS (af_xdp_device_class) = {
   .name = "AF_XDP interface",
+  .recovery = &af_xdp_recovery,
   .format_device = format_af_xdp_device,
   .format_device_name = format_af_xdp_device_name,
   .admin_up_down_function = af_xdp_interface_admin_up_down,

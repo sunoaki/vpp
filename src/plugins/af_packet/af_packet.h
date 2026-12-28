@@ -104,6 +104,7 @@ typedef struct
   u16 num_rx_pkts;
   u8 is_rx_pending;
   u8 is_tx_pending;
+  u8 tx_fault;
   vnet_hw_if_rx_mode mode;
 } af_packet_queue_t;
 

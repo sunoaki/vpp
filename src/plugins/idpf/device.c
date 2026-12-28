@@ -5,6 +5,7 @@
 #include <idpf/idpf.h>
 #include <vpp/app/version.h>
 #include <vnet/plugin/plugin.h>
+#include <vnet/interface/recovery.h>
 
 #define IDPF_RXQ_SZ 512
 #define IDPF_TXQ_SZ 512
@@ -322,39 +323,36 @@ idpf_vc_config_irq_map_unmap (vlib_main_t *vm, idpf_device_t *id,
   return error;
 }
 
+static clib_error_t *
+idpf_program_writeback (idpf_device_t *id, idpf_vport_t *vport)
+{
+  const virtchnl2_vector_chunk_t *vector = vport->recv_vectors->vchunks.vchunks;
+  u32 interval = idpf_reg_read (id, vector->itrn_reg_start);
+  if (interval == ~0u)
+    return clib_error_return (0, "IDPF interrupt interval unavailable");
+  if (!interval)
+    interval = IDPF_DFLT_INTERVAL;
+  idpf_reg_write (id, vector->dynctl_reg_start,
+		  VIRTCHNL2_ITR_IDX_0 << PF_GLINT_DYN_CTL_ITR_INDX_S |
+		    PF_GLINT_DYN_CTL_WB_ON_ITR_M | interval << PF_GLINT_DYN_CTL_INTERVAL_S);
+  return 0;
+}
+
 clib_error_t *
 idpf_config_rx_queues_irqs (vlib_main_t *vm, idpf_device_t *id,
 			    idpf_vport_t *vport)
 {
   virtchnl2_queue_vector_t *qv_map;
-  clib_error_t *error = 0;
-  u32 dynctl_reg_start;
-  u32 itrn_reg_start;
-  u32 dynctl_val, itrn_val;
+  clib_error_t *error = idpf_program_writeback (id, vport);
   int i;
+
+  if (error)
+    return error;
 
   qv_map = clib_mem_alloc_aligned (id->n_rx_queues *
 				     sizeof (virtchnl2_queue_vector_t),
 				   CLIB_CACHE_LINE_BYTES);
   clib_memset (qv_map, 0, id->n_rx_queues * sizeof (virtchnl2_queue_vector_t));
-
-  dynctl_reg_start = vport->recv_vectors->vchunks.vchunks->dynctl_reg_start;
-  itrn_reg_start = vport->recv_vectors->vchunks.vchunks->itrn_reg_start;
-  dynctl_val = idpf_reg_read (id, dynctl_reg_start);
-  idpf_log_debug (id, "Value of dynctl_reg_start is 0x%x", dynctl_val);
-  itrn_val = idpf_reg_read (id, itrn_reg_start);
-  idpf_log_debug (id, "Value of itrn_reg_start is 0x%x", itrn_val);
-
-  if (itrn_val != 0)
-    idpf_reg_write (id, dynctl_reg_start,
-		    VIRTCHNL2_ITR_IDX_0 << PF_GLINT_DYN_CTL_ITR_INDX_S |
-		      PF_GLINT_DYN_CTL_WB_ON_ITR_M |
-		      itrn_val << PF_GLINT_DYN_CTL_INTERVAL_S);
-  else
-    idpf_reg_write (id, dynctl_reg_start,
-		    VIRTCHNL2_ITR_IDX_0 << PF_GLINT_DYN_CTL_ITR_INDX_S |
-		      PF_GLINT_DYN_CTL_WB_ON_ITR_M |
-		      IDPF_DFLT_INTERVAL << PF_GLINT_DYN_CTL_INTERVAL_S);
 
   for (i = 0; i < id->n_rx_queues; i++)
     {
@@ -2221,8 +2219,79 @@ idpf_interface_admin_up_down (vnet_main_t *vnm, u32 hw_if_index, u32 flags)
   return 0;
 }
 
+static int
+idpf_writeback_available (idpf_device_t *id)
+{
+  if (!(id->flags & IDPF_DEVICE_F_INITIALIZED) || !(id->flags & IDPF_DEVICE_F_ADMIN_UP) ||
+      (id->flags & IDPF_DEVICE_F_ERROR) || id->pend_cmd != VIRTCHNL2_OP_UNKNOWN ||
+      !id->cur_vport_nb)
+    return 0;
+  u32 state = idpf_reg_read (id, PFGEN_RSTAT);
+  if (state == ~0u || !(state & PFGEN_RSTAT_PFR_STATE_M))
+    return 0;
+  for (u32 index = 0; index < id->cur_vport_nb; index++)
+    {
+      idpf_vport_t *vport = id->vports[index];
+      if (!vport || !vport->qv_map || !vport->recv_vectors ||
+	  !vport->recv_vectors->vchunks.num_vchunks)
+	return 0;
+    }
+  return 1;
+}
+
+static int
+idpf_writeback_disabled (const vnet_recovery_target_t *target)
+{
+  idpf_device_t *id = idpf_get_device (target->dev_instance);
+  if (!idpf_writeback_available (id))
+    return 0;
+  for (u32 index = 0; index < id->cur_vport_nb; index++)
+    {
+      const virtchnl2_vector_chunk_t *vector = id->vports[index]->recv_vectors->vchunks.vchunks;
+      u32 control = idpf_reg_read (id, vector->dynctl_reg_start);
+      if (control != ~0u && !(control & PF_GLINT_DYN_CTL_WB_ON_ITR_M))
+	return 1;
+    }
+  return 0;
+}
+
+static clib_error_t *
+idpf_check_writeback (const vnet_recovery_target_t *target)
+{
+  if (!idpf_writeback_available (idpf_get_device (target->dev_instance)))
+    return clib_error_return (0, "IDPF interrupt configuration unavailable");
+  return 0;
+}
+
+static clib_error_t *
+idpf_recover_writeback (const vnet_recovery_target_t *target)
+{
+  idpf_device_t *id = idpf_get_device (target->dev_instance);
+  for (u32 index = 0; index < id->cur_vport_nb; index++)
+    {
+      idpf_vport_t *vport = id->vports[index];
+      clib_error_t *error = idpf_program_writeback (id, vport);
+      if (error)
+	return error;
+      idpf_reg_flush (id);
+      u32 control = idpf_reg_read (id, vport->recv_vectors->vchunks.vchunks->dynctl_reg_start);
+      if (control == ~0u || !(control & PF_GLINT_DYN_CTL_WB_ON_ITR_M))
+	return clib_error_return (0, "IDPF vport %u interrupt writeback failed", index);
+    }
+  return 0;
+}
+
+static const vnet_recovery_ops_t idpf_recovery = {
+  .name = "idpf-interrupt-writeback",
+  .fault = idpf_writeback_disabled,
+  .check = idpf_check_writeback,
+  .reset = idpf_recover_writeback,
+  .verify = idpf_check_writeback,
+};
+
 VNET_DEVICE_CLASS (idpf_device_class, ) = {
   .name = "Infrastructure Data Path Function (IDPF) interface",
+  .recovery = &idpf_recovery,
   .format_device_name = format_idpf_device_name,
   .admin_up_down_function = idpf_interface_admin_up_down,
 };

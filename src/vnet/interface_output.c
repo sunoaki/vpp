@@ -575,7 +575,8 @@ VLIB_NODE_FN (vnet_interface_output_node)
   hi = vnet_get_sup_hw_interface (vnm, sw_if_index);
 
   if (!(si->flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP) ||
-      !(hi->flags & VNET_HW_INTERFACE_FLAG_LINK_UP))
+      !(hi->flags & VNET_HW_INTERFACE_FLAG_LINK_UP) ||
+      PREDICT_FALSE (clib_atomic_load_acq_n (&hi->recovery_isolated)))
     {
       return vlib_error_drop_buffers (
 	vm, node, from,
@@ -1297,7 +1298,7 @@ VLIB_NODE_FN (vnet_interface_output_arc_end_node)
   tmp = (u32 *) bufs;
 
 more:
-  next_index = vec_elt (im->if_out_arc_end_next_index_by_sw_if_index, swif);
+  next_index = clib_atomic_load_acq_n (&im->if_out_arc_end_next_index_by_sw_if_index[swif]);
   hi = vnet_get_sup_hw_interface (vnm, swif);
   vnet_hw_if_output_node_runtime_t *r = 0;
   void *ptr_tmp[VLIB_FRAME_SIZE], **p_tmp = ptr_tmp;
@@ -1308,6 +1309,12 @@ more:
   /* compare and compress based on comparison mask */
   clib_mask_compare_u32 (swif, sw_if_indices, mask, frame->n_vectors);
   n_comp = clib_compress_u32 (tmp, from, mask, frame->n_vectors);
+  if (PREDICT_FALSE (clib_atomic_load_acq_n (&hi->recovery_isolated)))
+    {
+      vlib_error_drop_buffers (vm, node, tmp, 1, n_comp, VNET_INTERFACE_OUTPUT_NEXT_DROP,
+			       hi->output_node_index, VNET_INTERFACE_OUTPUT_ERROR_INTERFACE_DOWN);
+      goto drop;
+    }
 
   /*
    * tx queue of given interface is not available on given thread

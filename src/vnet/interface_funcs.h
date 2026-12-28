@@ -14,6 +14,13 @@ vnet_get_hw_interface (vnet_main_t * vnm, u32 hw_if_index)
   return pool_elt_at_index (vnm->interface_main.hw_interfaces, hw_if_index);
 }
 
+static_always_inline int
+vnet_hw_if_is_recovering (u32 hw_if_index)
+{
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (&vnet_main, hw_if_index);
+  return clib_atomic_load_acq_n (&hw->recovery_isolated);
+}
+
 always_inline vnet_hw_interface_t *
 vnet_get_hw_interface_or_null (vnet_main_t * vnm, u32 hw_if_index)
 {
@@ -199,6 +206,8 @@ __clib_export void vnet_set_interface_output_node (vnet_main_t *vnm, u32 hw_if_i
 __clib_export void vnet_set_interface_l3_output_node (vlib_main_t *vm, u32 sw_if_index,
 						      u8 *output_node);
 __clib_export void vnet_reset_interface_l3_output_node (vlib_main_t *vm, u32 sw_if_index);
+
+void vnet_if_update_lookup_tables (vnet_main_t *vnm, u32 sw_if_index);
 
 /* Creates a software interface given template. */
 __clib_export clib_error_t *

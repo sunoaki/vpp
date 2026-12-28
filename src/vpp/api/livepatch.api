@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+option version = "1.0.0";
+
+service {
+  rpc want_maintenance_events returns want_maintenance_events_reply
+    events maintenance_event;
+};
+
+define livepatch_request
+{
+  u32 client_index;
+  u32 context;
+  string action[16];
+  string target[256];
+};
+
+define livepatch_request_reply
+{
+  u32 context;
+  i32 retval;
+  u64 job_id;
+};
+
+define livepatch_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define livepatch_details
+{
+  u32 context;
+  string patch_id[256];
+  string build[33];
+  bool active;
+  u64 generation;
+  u32 target_count;
+};
+
+define maintenance_get
+{
+  u32 client_index;
+  u32 context;
+  u64 job_id;
+};
+
+define maintenance_get_reply
+{
+  u32 context;
+  i32 retval;
+  u64 job_id;
+  u64 generation;
+  u64 barriers;
+  u8 state;
+  string source[16];
+  string action[64];
+  string target[256];
+  string detail[256];
+  f64 started;
+  f64 finished;
+};
+
+autoreply define want_maintenance_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable;
+};
+
+define maintenance_event
+{
+  u32 client_index;
+  u64 job_id;
+  u8 state;
+  string detail[256];
+};

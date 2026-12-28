@@ -248,9 +248,8 @@ VLIB_NODE_FN (netmap_input_node) (vlib_main_t * vm,
   for (i = 0; i < vec_len (nm->interfaces); i++)
     {
       nmi = vec_elt_at_index (nm->interfaces, i);
-      if (nmi->is_admin_up &&
-	  (i % nm->input_cpu_count) ==
-	  (thread_index - nm->input_cpu_first_index))
+      if ((nmi->is_admin_up) && !vnet_hw_if_is_recovering (nmi->hw_if_index) &&
+	  (i % nm->input_cpu_count) == (thread_index - nm->input_cpu_first_index))
 	n_rx_packets += netmap_device_input_fn (vm, node, frame, nmi);
     }
 

@@ -511,7 +511,7 @@ vnet_sw_interface_admin_down (vnet_main_t * vnm, u32 sw_if_index)
     }
 }
 
-static void
+void
 vnet_if_update_lookup_tables (vnet_main_t *vnm, u32 sw_if_index)
 {
   vnet_interface_main_t *im = &vnm->interface_main;
@@ -521,9 +521,9 @@ vnet_if_update_lookup_tables (vnet_main_t *vnm, u32 sw_if_index)
   vec_validate_init_empty (im->if_out_arc_end_next_index_by_sw_if_index,
 			   sw_if_index, ~0);
 
-  im->hw_if_index_by_sw_if_index[sw_if_index] = hi->hw_if_index;
-  im->if_out_arc_end_next_index_by_sw_if_index[sw_if_index] =
-    hi->if_out_arc_end_node_next_index;
+  clib_atomic_store_rel_n (&im->hw_if_index_by_sw_if_index[sw_if_index], hi->hw_if_index);
+  clib_atomic_store_rel_n (&im->if_out_arc_end_next_index_by_sw_if_index[sw_if_index],
+			   hi->if_out_arc_end_node_next_index);
 }
 
 static u32

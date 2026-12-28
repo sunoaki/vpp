@@ -198,6 +198,33 @@ class TestLACP(VppTestCase):
                     if timeouut <= 0:
                         return 0
 
+    def check_member_recovery(self, member, sibling, scope, protocol=""):
+        def members():
+            return {
+                item.sw_if_index: item for item in self.vapi.sw_interface_lacp_dump()
+            }
+
+        before = members()
+        request = self.vapi.interface_recovery_request(
+            sw_if_index=member.sw_if_index, scope=scope, protocol=protocol
+        )
+        self.assertGreater(request.job_id, 0)
+        for _ in range(100):
+            status = self.vapi.maintenance_get(job_id=request.job_id)
+            peer = members()[sibling.sw_if_index]
+            self.assertEqual(peer.actor_state, LACP_COLLECTION_AND_DISTRIBUTION_STATE)
+            if status.state >= 2:
+                break
+            self.sleep(0.1)
+        self.assertEqual(status.state, 2, status.detail)
+        self.assertEqual(self.wait_for_lacp_connect(30), 1)
+        after = members()
+        self.assertEqual(before.keys(), after.keys())
+        for index, previous in before.items():
+            self.assertEqual(after[index].actor_port_number, previous.actor_port_number)
+            self.assertEqual(after[index].actor_key, previous.actor_key)
+            self.assertEqual(after[index].actor_system, previous.actor_system)
+
     def test_lacp_connect(self):
         """LACP protocol connect test"""
 
@@ -326,6 +353,9 @@ class TestLACP(VppTestCase):
 
         self.logger.info(self.vapi.ppcli("show lacp"))
         self.logger.info(self.vapi.ppcli("show lacp details"))
+
+        self.check_member_recovery(memif1, memif2, "driver")
+        self.check_member_recovery(memif1, memif2, "protocol", "lacp")
 
         # detach member memif1
         bond0.detach_vpp_bond_interface(sw_if_index=memif1.sw_if_index)

@@ -162,6 +162,8 @@ VNET_DEV_NODE_FN (ige_tx_node)
 {
   vnet_dev_tx_node_runtime_t *rt = vnet_dev_get_tx_node_runtime (node);
   vnet_dev_tx_queue_t *txq = rt->tx_queue;
+  if (vnet_dev_tx_isolated (vm, txq, frame))
+    return frame->n_vectors;
   vnet_dev_t *dev = txq->port->dev;
   u32 *from = vlib_frame_vector_args (frame);
   u16 n, n_left;

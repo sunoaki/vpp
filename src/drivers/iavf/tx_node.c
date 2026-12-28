@@ -452,6 +452,8 @@ VNET_DEV_NODE_FN (iavf_tx_node)
 {
   vnet_dev_tx_node_runtime_t *rt = vnet_dev_get_tx_node_runtime (node);
   vnet_dev_tx_queue_t *txq = rt->tx_queue;
+  if (vnet_dev_tx_isolated (vm, txq, frame))
+    return frame->n_vectors;
   vnet_dev_port_t *port = txq->port;
   vnet_dev_t *dev = port->dev;
   iavf_txq_t *atq = vnet_dev_get_tx_queue_data (txq);

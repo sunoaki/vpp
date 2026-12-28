@@ -551,6 +551,12 @@ VNET_DEVICE_CLASS_TX_FN (rdma_device_class) (vlib_main_t * vm,
   rdma_main_t *rm = &rdma_main;
   vnet_interface_output_runtime_t *ord = (void *) node->runtime_data;
   rdma_device_t *rd = pool_elt_at_index (rm->devices, ord->dev_instance);
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (rd->hw_if_index)))
+    {
+      vlib_buffer_free (vm, vlib_frame_vector_args (frame), frame->n_vectors);
+      vlib_error_count (vm, node->node_index, RDMA_TX_ERROR_ISOLATED, frame->n_vectors);
+      return 0;
+    }
   rdma_txq_t *txq =
     vec_elt_at_index (rd->txqs, vm->thread_index % vec_len (rd->txqs));
   u32 *from, n_buffers, n_left;

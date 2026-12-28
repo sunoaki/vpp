@@ -313,6 +313,7 @@ typedef struct
 } memif_main_t;
 
 extern memif_main_t memif_main;
+extern const struct vnet_recovery_ops memif_recovery;
 extern vnet_device_class_t memif_device_class;
 extern vlib_node_registration_t memif_input_node;
 

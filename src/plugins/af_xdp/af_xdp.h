@@ -208,7 +208,7 @@ typedef struct
 void af_xdp_create_if (vlib_main_t * vm, af_xdp_create_if_args_t * args);
 int af_xdp_delete_if (vlib_main_t *vm, af_xdp_device_t *ad);
 
-void af_xdp_device_input_refill (af_xdp_device_t *ad);
+int af_xdp_device_input_refill (af_xdp_device_t *ad);
 void af_xdp_device_input_reset (af_xdp_device_t *ad);
 
 extern vlib_node_registration_t af_xdp_input_node;
@@ -233,7 +233,8 @@ typedef struct
   _ (TOO_MANY_SEGS, "too many packet segments")                                                    \
   _ (ZERO_LENGTH_SEG, "zero length packet segment")                                                \
   _ (SYSCALL_REQUIRED, "syscall required")                                                         \
-  _ (SYSCALL_FAILURES, "syscall failures")
+  _ (SYSCALL_FAILURES, "syscall failures")                                                         \
+  _ (ISOLATED, "interface isolated for recovery")
 
 typedef enum
 {

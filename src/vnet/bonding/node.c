@@ -146,6 +146,13 @@ bond_update_next (vlib_main_t * vm, vlib_node_runtime_t * node,
   ALWAYS_ASSERT (bif);
   ASSERT (vec_len (bif->members));
 
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (bif->hw_if_index)))
+    {
+      *last_member_sw_if_index = ~0;
+      *error = node->errors[BOND_INPUT_ERROR_IF_DOWN];
+      return;
+    }
+
   if (PREDICT_FALSE (bif->admin_up == 0))
     {
       *bond_sw_if_index = member_sw_if_index;

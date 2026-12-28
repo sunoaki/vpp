@@ -387,6 +387,12 @@ VNET_DEVICE_CLASS_TX_FN (tap_device_class)
   u32 to[GRO_TO_VECTOR_SIZE (n_pkts)];
   u16 retry_count = 2;
 
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (tif->hw_if_index)))
+    {
+      vlib_buffer_free (vm, buffers, frame->n_vectors);
+      return frame->n_vectors;
+    }
+
   if (tf->shared_queue)
     CLIB_SPINLOCK_LOCK (txq->lock)
 

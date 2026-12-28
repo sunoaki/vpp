@@ -9,6 +9,8 @@
 #include <vnet/adj/adj_delegate.h>
 #include <vnet/adj/adj_midchain.h>
 #include <vnet/fib/fib_types.h>
+#include <vnet/fib/fib_table.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/tunnel/tunnel_dp.h>
 #include <vpp/app/version.h>
 #include <vnet/plugin/plugin.h>
@@ -935,15 +937,52 @@ gre_tunnel_desc (u32 sw_if_index, ip46_address_t *src, ip46_address_t *dst,
   return (0);
 }
 
-VNET_DEVICE_CLASS (gre_device_class) = {
-  .name = "GRE tunnel device",
-  .format_device_name = format_gre_tunnel_name,
-  .format_device = format_gre_device,
-  .format_tx_trace = format_gre_tx_trace,
-  .admin_up_down_function = gre_interface_admin_up_down,
-  .ip_tun_desc = gre_tunnel_desc,
+static int
+gre_recovery_applies (const vnet_recovery_target_t *target)
+{
+  const gre_tunnel_t *tunnel = gre_tunnel_find_by_sw_if_index (target->sw_if_index);
+  return tunnel && tunnel->dev_instance == target->dev_instance &&
+	 tunnel->hw_if_index == target->hw_if_index && tunnel->mode == TUNNEL_MODE_P2P &&
+	 tunnel->type == GRE_TUNNEL_TYPE_L3;
+}
+
+static clib_error_t *
+gre_recover (const vnet_recovery_target_t *target, int apply)
+{
+  const gre_tunnel_t *tunnel = gre_tunnel_find_by_sw_if_index (target->sw_if_index);
+  fib_node_index_t entry =
+    fib_table_lookup_exact_match (tunnel->outer_fib_index, &tunnel->tunnel_dst);
+  return adj_midchain_recover (target->sw_if_index, entry, gre_rewrite_len (tunnel), apply);
+}
+
+static clib_error_t *
+gre_recovery_check (const vnet_recovery_target_t *target)
+{
+  return gre_recover (target, 0);
+}
+
+static clib_error_t *
+gre_recovery_reset (const vnet_recovery_target_t *target)
+{
+  return gre_recover (target, 1);
+}
+
+static const vnet_recovery_ops_t gre_recovery = {
+  .name = "gre",
+  .applies = gre_recovery_applies,
+  .check = gre_recovery_check,
+  .reset = gre_recovery_reset,
+};
+
+VNET_DEVICE_CLASS (gre_device_class) = { .name = "GRE tunnel device",
+					 .recovery = &gre_recovery,
+					 .format_device_name = format_gre_tunnel_name,
+					 .format_device = format_gre_device,
+					 .format_tx_trace = format_gre_tx_trace,
+					 .admin_up_down_function = gre_interface_admin_up_down,
+					 .ip_tun_desc = gre_tunnel_desc,
 #ifdef SOON
-  .clear counter = 0;
+					 .clear counter = 0;
 #endif
 }
 ;

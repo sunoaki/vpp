@@ -174,6 +174,7 @@ typedef struct vlib_main_t
 
   /* thread, cpu and numa_node indices */
   clib_thread_index_t thread_index;
+  u64 maintenance_generation;
   u32 numa_node;
 
   /* epoll and eventfd */

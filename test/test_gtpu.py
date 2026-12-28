@@ -15,6 +15,7 @@ from scapy.contrib.gtp import GTP_U_Header
 import util
 from vpp_ip_route import VppIpRoute, VppRoutePath
 from vpp_ip import INVALID_INDEX
+from vpp_interface import recover_interface_driver
 
 
 @tag_fixme_vpp_workers
@@ -74,6 +75,39 @@ class TestGtpuUDP(VppTestCase):
 
         self.ip6_err = err
 
+    def _check_recycled_recovery(self):
+        """Reusing a hidden interface must discard the previous tunnel policy."""
+        tunnel = dict(
+            mcast_sw_if_index=0xFFFFFFFF,
+            decap_next_index=0xFFFFFFFF,
+            src_address=self.pg0.local_ip4,
+            dst_address=self.pg0.remote_ip4,
+            teid=17,
+        )
+        first = self.vapi.gtpu_add_del_tunnel(is_add=True, **tunnel)
+        try:
+            self.vapi.interface_recovery_set(
+                sw_if_index=first.sw_if_index,
+                enable=True,
+                retries=1,
+                cooldown=7,
+                delays=[2, 3, 4],
+            )
+            recover_interface_driver(self, first.sw_if_index)
+        finally:
+            self.vapi.gtpu_add_del_tunnel(is_add=False, **tunnel)
+        tunnel["teid"] = 18
+        second = self.vapi.gtpu_add_del_tunnel(is_add=True, **tunnel)
+        try:
+            self.assertEqual(first.sw_if_index, second.sw_if_index)
+            policy = self.vapi.interface_recovery_get(sw_if_index=second.sw_if_index)
+            self.assertFalse(policy.enable)
+            self.assertEqual((policy.retries, policy.cooldown), (3, 60))
+            self.assertIn("attempts 0", policy.status)
+            self.assertNotIn(" job ", policy.status)
+        finally:
+            self.vapi.gtpu_add_del_tunnel(is_add=False, **tunnel)
+
     def test_udp_port(self):
         """test UDP ports
         Check if there are no udp listeners before gtpu is enabled
@@ -119,6 +153,7 @@ class TestGtpuUDP(VppTestCase):
             src_address=self.pg0.local_ip6,
             dst_address=self.pg0.remote_ip6,
         )
+        self._check_recycled_recovery()
 
 
 @unittest.skipIf("gtpu" in config.excluded_plugins, "Exclude GTPU plugin tests")
@@ -194,6 +229,7 @@ class TestGtpu(BridgeDomain, VppTestCase):
         Send frames from pg1
         Verify receipt of encapsulated frames on pg0
         """
+        recover_interface_driver(self, self.single_tunnel_index)
         self.pg1.add_stream([self.frame_reply])
 
         self.pg0.enable_capture()
@@ -371,6 +407,7 @@ class TestGtpu(BridgeDomain, VppTestCase):
                 dst_address=cls.pg0.remote_ip4,
                 teid=cls.single_tunnel_vni,
             )
+            cls.single_tunnel_index = r.sw_if_index
             cls.vapi.sw_interface_set_l2_bridge(
                 rx_sw_if_index=r.sw_if_index, bd_id=cls.single_tunnel_bd
             )

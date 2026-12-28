@@ -12,6 +12,7 @@
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/fib/fib_entry.h>
 #include <vnet/fib/fib_table.h>
+#include <vnet/interface/tunnel_recovery.h>
 #include <vnet/fib/fib_entry_track.h>
 #include <vnet/mfib/mfib_table.h>
 #include <vnet/adj/adj_mcast.h>
@@ -140,8 +141,11 @@ gtpu_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index, u32 flags)
   return /* no error */ 0;
 }
 
-VNET_DEVICE_CLASS (gtpu_device_class,static) = {
+static const vnet_recovery_ops_t gtpu_recovery;
+
+VNET_DEVICE_CLASS (gtpu_device_class, static) = {
   .name = "GTPU",
+  .recovery = &gtpu_recovery,
   .format_device_name = format_gtpu_name,
   .format_tx_trace = format_gtpu_encap_trace,
   .admin_up_down_function = gtpu_interface_admin_up_down,
@@ -163,19 +167,62 @@ VNET_HW_INTERFACE_CLASS (gtpu_hw_class) =
   .flags = VNET_HW_INTERFACE_CLASS_FLAG_P2P,
 };
 
-static void
-gtpu_tunnel_restack_dpo (gtpu_tunnel_t * t)
+static vnet_tunnel_forwarding_t
+gtpu_forwarding (gtpu_tunnel_t *tunnel)
 {
-  dpo_id_t dpo = DPO_INVALID;
-  u32 encap_index = ip46_address_is_ip4 (&t->dst) ?
-    gtpu4_encap_node.index : gtpu6_encap_node.index;
-  fib_forward_chain_type_t forw_type = ip46_address_is_ip4 (&t->dst) ?
-    FIB_FORW_CHAIN_TYPE_UNICAST_IP4 : FIB_FORW_CHAIN_TYPE_UNICAST_IP6;
-
-  fib_entry_contribute_forwarding (t->fib_entry_index, forw_type, &dpo);
-  dpo_stack_from_node (encap_index, &t->next_dpo, &dpo);
-  dpo_reset (&dpo);
+  return (vnet_tunnel_forwarding_t) {
+    .destination = &tunnel->dst,
+    .entry = tunnel->fib_entry_index,
+    .fib_index = tunnel->encap_fib_index,
+    .encap_node =
+      ip46_address_is_ip4 (&tunnel->dst) ? gtpu4_encap_node.index : gtpu6_encap_node.index,
+    .next = &tunnel->next_dpo,
+  };
 }
+
+static void
+gtpu_tunnel_restack_dpo (gtpu_tunnel_t *tunnel)
+{
+  vnet_tunnel_forwarding_t forwarding = gtpu_forwarding (tunnel);
+  vnet_tunnel_restack (&forwarding);
+}
+
+static int
+gtpu_recovery_applies (const vnet_recovery_target_t *target)
+{
+  if (pool_is_free_index (gtpu_main.tunnels, target->dev_instance))
+    return 0;
+  const gtpu_tunnel_t *tunnel = pool_elt_at_index (gtpu_main.tunnels, target->dev_instance);
+  return tunnel->sw_if_index == target->sw_if_index && tunnel->hw_if_index == target->hw_if_index &&
+	 !ip46_address_is_multicast (&tunnel->dst);
+}
+
+static clib_error_t *
+gtpu_recover (const vnet_recovery_target_t *target, int apply)
+{
+  gtpu_tunnel_t *tunnel = pool_elt_at_index (gtpu_main.tunnels, target->dev_instance);
+  vnet_tunnel_forwarding_t forwarding = gtpu_forwarding (tunnel);
+  return vnet_tunnel_recover (&forwarding, apply);
+}
+
+static clib_error_t *
+gtpu_recovery_check (const vnet_recovery_target_t *target)
+{
+  return gtpu_recover (target, 0);
+}
+
+static clib_error_t *
+gtpu_recovery_reset (const vnet_recovery_target_t *target)
+{
+  return gtpu_recover (target, 1);
+}
+
+static const vnet_recovery_ops_t gtpu_recovery = {
+  .name = "gtpu",
+  .applies = gtpu_recovery_applies,
+  .check = gtpu_recovery_check,
+  .reset = gtpu_recovery_reset,
+};
 
 static gtpu_tunnel_t *
 gtpu_tunnel_from_fib_node (fib_node_t * node)
@@ -752,6 +799,7 @@ int vnet_gtpu_add_mod_del_tunnel
       /* delete tunnel */
       vnet_sw_interface_set_flags (vnm, t->sw_if_index, 0 /* down */ );
       vnet_sw_interface_t *si = vnet_get_sw_interface (vnm, t->sw_if_index);
+      vnet_recovery_forget (t->sw_if_index);
       si->flags |= VNET_SW_INTERFACE_FLAG_HIDDEN;
 
       /* make sure tunnel is removed from l2 bd or xconnect */

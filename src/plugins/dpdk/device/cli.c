@@ -304,6 +304,11 @@ set_dpdk_if_desc (vlib_main_t * vm, unformat_input_t * input,
     }
 
   xd = vec_elt_at_index (dm->devices, hw->dev_instance);
+  if (dpdk_recovery_busy (xd))
+    {
+      error = clib_error_return (0, "interface isolated for recovery");
+      goto done;
+    }
 
   /* A negative count cannot be a descriptor ring size. Reject it here rather
      than letting it wrap on the way to the unsigned fields. */

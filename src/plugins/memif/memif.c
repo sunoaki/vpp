@@ -20,6 +20,7 @@
 #include <vlib/file.h>
 #include <vnet/plugin/plugin.h>
 #include <vnet/ethernet/ethernet.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/interface/rx_queue_funcs.h>
 #include <vnet/interface/tx_queue_funcs.h>
 #include <vpp/app/version.h>
@@ -77,12 +78,44 @@ memif_disconnect_free_zc_queue_buffer (memif_queue_t * mq, u8 is_rx)
   vec_free (mq->buffers);
 }
 
+static void
+memif_free_connection (memif_if_t *mif)
+{
+  memif_queue_t *queue;
+  memif_region_t *region;
+  vec_foreach (queue, mif->rx_queues)
+    {
+      memif_queue_intfd_close (queue);
+      vec_free (queue->buffers);
+    }
+  vec_free (mif->rx_queues);
+  vec_foreach (queue, mif->tx_queues)
+    {
+      memif_queue_intfd_close (queue);
+      vec_free (queue->buffers);
+    }
+  vec_free (mif->tx_queues);
+
+  vec_foreach (region, mif->regions)
+    {
+      if (region->is_external)
+	continue;
+      if (region->shm && region->shm != MAP_FAILED && munmap (region->shm, region->region_size))
+	memif_log_err (mif, "munmap failed, errno = %d", errno);
+      if (region->fd > -1)
+	close (region->fd);
+    }
+  vec_free (mif->regions);
+  vec_free (mif->remote_name);
+  vec_free (mif->remote_if_name);
+  clib_fifo_free (mif->msg_queue);
+}
+
 void
 memif_disconnect (memif_if_t * mif, clib_error_t * err)
 {
   memif_main_t *mm = &memif_main;
   vnet_main_t *vnm = vnet_get_main ();
-  memif_region_t *mr;
   memif_queue_t *mq;
   int i;
   vlib_main_t *vm = vlib_get_main ();
@@ -164,30 +197,7 @@ memif_disconnect (memif_if_t * mif, clib_error_t * err)
   vnet_hw_if_unregister_all_tx_queues (vnm, mif->hw_if_index);
   vnet_hw_if_update_runtime_data (vnm, mif->hw_if_index);
 
-  /* free tx and rx queues */
-  vec_foreach (mq, mif->rx_queues)
-    memif_queue_intfd_close (mq);
-  vec_free (mif->rx_queues);
-
-  vec_foreach (mq, mif->tx_queues)
-    memif_queue_intfd_close (mq);
-  vec_free (mif->tx_queues);
-
-  /* free memory regions */
-  vec_foreach (mr, mif->regions)
-    {
-      int rv;
-      if (mr->is_external)
-	continue;
-      if ((rv = munmap (mr->shm, mr->region_size)))
-	memif_log_err (mif, "munmap failed, rv = %d", rv);
-      if (mr->fd > -1)
-	close (mr->fd);
-    }
-  vec_free (mif->regions);
-  vec_free (mif->remote_name);
-  vec_free (mif->remote_if_name);
-  clib_fifo_free (mif->msg_queue);
+  memif_free_connection (mif);
 
   if (with_barrier)
     vlib_worker_thread_barrier_release (vm);
@@ -722,6 +732,99 @@ VLIB_REGISTER_NODE (memif_process_node,static) = {
   .function = memif_process,
   .type = VLIB_NODE_TYPE_PROCESS,
   .name = "memif-process",
+};
+
+static clib_error_t *
+memif_recovery_check (const vnet_recovery_target_t *target)
+{
+  memif_if_t *mif = pool_elt_at_index (memif_main.interfaces, target->dev_instance);
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnet_get_main (), target->hw_if_index);
+  if (mif->flags & MEMIF_IF_FLAG_DELETING)
+    return clib_error_return (0, "memif is being deleted");
+  if (!(mif->flags & MEMIF_IF_FLAG_CONNECTED))
+    {
+      if (vec_len (hw->rx_queue_indices) || vec_len (hw->tx_queue_indices))
+	return clib_error_return (0, "memif still has registered queues");
+      if (!mif->sock && !(mif->flags & MEMIF_IF_FLAG_IS_SLAVE))
+	return clib_error_return (0, "memif listener is waiting for a peer");
+      if (!(mif->flags & MEMIF_IF_FLAG_ADMIN_UP))
+	return clib_error_return (0, "memif is administratively down");
+      return 0;
+    }
+
+  memif_queue_t *queue;
+  if (!vec_len (mif->rx_queues) || !vec_len (mif->tx_queues))
+    return clib_error_return (0, "memif is missing negotiated queues");
+  vec_foreach (queue, mif->rx_queues)
+    if (!queue->ring || queue->ring->cookie != MEMIF_COOKIE || queue->int_clib_file_index == ~0)
+      return clib_error_return (0, "memif invalid rx ring %u", (u32) (queue - mif->rx_queues));
+  vec_foreach (queue, mif->tx_queues)
+    if (!queue->ring || queue->ring->cookie != MEMIF_COOKIE)
+      return clib_error_return (0, "memif invalid tx ring %u", (u32) (queue - mif->tx_queues));
+  return 0;
+}
+
+static clib_error_t *
+memif_recovery_reset (const vnet_recovery_target_t *target)
+{
+  memif_if_t *mif = pool_elt_at_index (memif_main.interfaces, target->dev_instance);
+  if (!(mif->flags & MEMIF_IF_FLAG_CONNECTED))
+    {
+      /* No queues were published. The listener can serve other interfaces. */
+      if (mif->sock)
+	{
+	  memif_socket_file_t *file =
+	    pool_elt_at_index (memif_main.socket_files, mif->socket_file_index);
+	  hash_unset (file->dev_instance_by_fd, mif->sock->fd);
+	  memif_socket_close (&mif->sock);
+	}
+      memif_free_connection (mif);
+      clib_memset (&mif->run, 0, sizeof (mif->run));
+      mif->flags &= ~MEMIF_IF_FLAG_CONNECTING;
+      if (mif->flags & MEMIF_IF_FLAG_IS_SLAVE)
+	vlib_process_signal_event (vlib_get_main (), memif_process_node.index,
+				   MEMIF_PROCESS_EVENT_ADMIN_UP_DOWN, 0);
+      return 0;
+    }
+
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 qid;
+  vec_foreach_index (qid, mif->rx_queues)
+    {
+      vnet_hw_if_rx_mode mode = vnet_hw_if_get_rx_queue_mode (vnm, mif->rx_queues[qid].queue_index);
+      clib_error_t *error =
+	memif_device_class.rx_mode_change_function (vnm, target->hw_if_index, qid, mode);
+      if (error)
+	return error;
+    }
+  return 0;
+}
+
+static clib_error_t *
+memif_recovery_verify (const vnet_recovery_target_t *target)
+{
+  memif_if_t *mif = pool_elt_at_index (memif_main.interfaces, target->dev_instance);
+  if (!(mif->flags & MEMIF_IF_FLAG_CONNECTED))
+    {
+      if (mif->sock || (mif->flags & MEMIF_IF_FLAG_CONNECTING))
+	return clib_error_return (0, "memif handshake did not reset");
+      return 0;
+    }
+  memif_queue_t *queue;
+  vec_foreach (queue, mif->rx_queues)
+    {
+      vnet_hw_if_rx_mode mode = vnet_hw_if_get_rx_queue_mode (vnet_get_main (), queue->queue_index);
+      if (!!(queue->ring->flags & MEMIF_RING_FLAG_MASK_INT) != (mode == VNET_HW_IF_RX_MODE_POLLING))
+	return clib_error_return (0, "memif notification mismatch on queue %u", queue->queue_index);
+    }
+  return 0;
+}
+
+const vnet_recovery_ops_t memif_recovery = {
+  .name = "memif",
+  .check = memif_recovery_check,
+  .reset = memif_recovery_reset,
+  .verify = memif_recovery_verify,
 };
 
 /*

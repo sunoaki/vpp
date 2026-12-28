@@ -696,7 +696,7 @@ VNET_DEVICE_CLASS_TX_FN (vhost_user_device_class) (vlib_main_t * vm,
   u32 or_flags;
   vnet_hw_if_tx_frame_t *tf = vlib_frame_scalar_args (frame);
 
-  if (PREDICT_FALSE (!vui->admin_up))
+  if (PREDICT_FALSE (!vui->admin_up || vnet_hw_if_is_recovering (vui->hw_if_index)))
     {
       error = VHOST_USER_TX_FUNC_ERROR_DOWN;
       goto done3;
@@ -1113,6 +1113,7 @@ vhost_user_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index,
 
 VNET_DEVICE_CLASS (vhost_user_device_class) = {
   .name = "vhost-user",
+  .recovery = &vhost_user_recovery,
   .tx_function_n_errors = VHOST_USER_TX_FUNC_N_ERROR,
   .tx_function_error_strings = vhost_user_tx_func_error_strings,
   .format_device_name = format_vhost_user_interface_name,

@@ -257,6 +257,8 @@ class TestIPIP(VppTestCase):
             )
             ip6_via_tunnel.add_vpp_config()
 
+        tun_dscp.recover_driver()
+
         #
         # Encapsulation
         #

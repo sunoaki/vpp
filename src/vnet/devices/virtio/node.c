@@ -684,7 +684,7 @@ VLIB_NODE_FN (virtio_input_node) (vlib_main_t * vm,
     {
       virtio_if_t *vif;
       vif = vec_elt_at_index (vim->interfaces, p->dev_instance);
-      if (vif->flags & VIRTIO_IF_FLAG_ADMIN_UP)
+      if ((vif->flags & VIRTIO_IF_FLAG_ADMIN_UP) && !vnet_hw_if_is_recovering (vif->hw_if_index))
 	{
 	  n_rx +=
 	    virtio_device_input_inline (vm, node, frame, vif, p->queue_id);

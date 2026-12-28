@@ -14,6 +14,7 @@
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/ethernet/arp_packet.h>
 #include <vnet/interface/rx_queue_funcs.h>
+#include <vnet/interface/recovery.h>
 #include <dpdk/buffer.h>
 #include <dpdk/device/dpdk.h>
 #include <dpdk/device/dpdk_priv.h>
@@ -38,6 +39,8 @@ static struct
 void
 dpdk_device_error (dpdk_device_t * xd, char *str, int rv)
 {
+  xd->recovery_retryable = (!vec_len (xd->errors) || xd->recovery_retryable) &&
+			   (rv == -EAGAIN || rv == -EBUSY || rv == -ETIMEDOUT);
   dpdk_log_err ("Interface %U error %d: %s", format_dpdk_device_name,
 		xd->device_index, rv, rte_strerror (rv));
   xd->errors = clib_error_return (xd->errors, "%s[port:%d, errno:%d]: %s",
@@ -136,17 +139,22 @@ dpdk_device_setup (dpdk_device_t *xd)
   ASSERT (vlib_get_thread_index () == 0);
 
   clib_error_free (xd->errors);
+  xd->recovery_retryable = 0;
   sw->flags &= ~VNET_SW_INTERFACE_FLAG_ERROR;
 
-  if (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP)
+  if ((xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP) && !xd->recovery_isolated)
     {
+      if (dpdk_device_stop (xd))
+	goto error;
       vnet_hw_interface_set_flags (vnm, xd->hw_if_index, 0);
-      dpdk_device_stop (xd);
     }
 
   rv = rte_eth_dev_info_get (xd->port_id, &dev_info);
   if (rv)
-    dpdk_device_error (xd, "rte_eth_dev_info_get", rv);
+    {
+      dpdk_device_error (xd, "rte_eth_dev_info_get", rv);
+      goto error;
+    }
 
   dpdk_log_debug ("[%u] configuring device %U", xd->port_id,
 		  format_dpdk_rte_device, dev_info.device);
@@ -230,6 +238,8 @@ dpdk_device_setup (dpdk_device_t *xd)
   max_frame_size = clib_min (xd->max_supported_frame_size,
 			     ethernet_main.default_mtu + hi->frame_overhead);
 
+  if (xd->recovery_isolated && hi->max_frame_size)
+    max_frame_size = hi->max_frame_size;
   conf.rxmode.mtu = max_frame_size - xd->driver_frame_overhead;
 
 retry:
@@ -246,8 +256,11 @@ retry:
       goto error;
     }
 
-  hi->max_frame_size = 0;
-  vnet_hw_interface_set_max_frame_size (vnm, xd->hw_if_index, max_frame_size);
+  if (!xd->recovery_isolated || !hi->max_frame_size)
+    {
+      hi->max_frame_size = 0;
+      vnet_hw_interface_set_max_frame_size (vnm, xd->hw_if_index, max_frame_size);
+    }
   dpdk_log_debug ("[%u] max_frame_size %u max max_frame_size %u "
 		  "driver_frame_overhead %u",
 		  xd->port_id, hi->max_frame_size,
@@ -324,8 +337,8 @@ retry:
   /* unconditionally set mac filtering cap */
   caps.val = caps.mask = VNET_HW_IF_CAP_MAC_FILTER;
 
-  ethernet_set_flags (vnm, xd->hw_if_index,
-		      ETHERNET_INTERFACE_FLAG_DEFAULT_L3);
+  if (!xd->recovery_isolated)
+    ethernet_set_flags (vnm, xd->hw_if_index, ETHERNET_INTERFACE_FLAG_DEFAULT_L3);
 
   for (int i = 0; i < ARRAY_LEN (tx_off_caps_map); i++)
     {
@@ -360,6 +373,9 @@ dpdk_rx_read_ready (clib_file_t *uf)
   u32 qidx = uf->private_data;
   vnet_hw_if_rx_queue_t *rxq = vnet_hw_if_get_rx_queue (vnm, qidx);
   dpdk_device_t *xd = vec_elt_at_index (dm->devices, rxq->dev_instance);
+
+  if (clib_atomic_load_acq_n (&xd->recovery_isolated))
+    return 0;
 
   u64 b;
   CLIB_UNUSED (ssize_t size) = read (uf->file_descriptor, &b, sizeof (b));
@@ -494,13 +510,15 @@ dpdk_device_start (dpdk_device_t * xd)
       dpdk_device_error (xd, "rte_eth_dev_start", rv);
       return;
     }
+  xd->port_started = 1;
 
   dpdk_log_debug ("[%u] RX burst function: %U", xd->port_id,
 		  format_dpdk_burst_fn, xd, VLIB_RX);
   dpdk_log_debug ("[%u] TX burst function: %U", xd->port_id,
 		  format_dpdk_burst_fn, xd, VLIB_TX);
 
-  dpdk_setup_interrupts (xd);
+  if (!xd->recovery_isolated)
+    dpdk_setup_interrupts (xd);
 
   if (xd->default_mac_address)
     rv = rte_eth_dev_default_mac_addr_set (xd->port_id,
@@ -520,24 +538,312 @@ dpdk_device_start (dpdk_device_t * xd)
 		 xd->device_index);
 }
 
-void
-dpdk_device_stop (dpdk_device_t * xd)
+int
+dpdk_device_stop (dpdk_device_t *xd)
 {
   vnet_main_t *vnm = vnet_get_main ();
 
-  if (xd->flags & DPDK_DEVICE_FLAG_PMD_INIT_FAIL)
-    return;
+  if (!xd->port_started)
+    return 0;
 
   dpdk_remove_interrupt_files (xd);
   vnet_hw_if_unset_caps (vnm, xd->hw_if_index, VNET_HW_IF_CAP_INT_MODE);
   vnet_hw_if_update_runtime_data (vnm, xd->hw_if_index);
   rte_eth_allmulticast_disable (xd->port_id);
-  rte_eth_dev_stop (xd->port_id);
+  int rv = rte_eth_dev_stop (xd->port_id);
+  if (rv)
+    {
+      dpdk_device_error (xd, "rte_eth_dev_stop", rv);
+      rte_eth_allmulticast_enable (xd->port_id);
+      dpdk_setup_interrupts (xd);
+      return rv;
+    }
+  xd->port_started = 0;
   clib_memset (&xd->link, 0, sizeof (struct rte_eth_link));
 
-  dpdk_log_info ("Interface %U stopped", format_dpdk_device_name,
-		 xd->device_index);
+  dpdk_log_info ("Interface %U stopped", format_dpdk_device_name, xd->device_index);
+  return 0;
 }
+
+static u32 dpdk_port_events[RTE_MAX_ETHPORTS];
+
+static int
+dpdk_recovery_event (uint16_t port, enum rte_eth_event_type event, void *arg, void *result)
+{
+  /* Driver callbacks may run on an interrupt thread or inside a control operation. */
+  clib_atomic_store_rel_n (&dpdk_port_events[port],
+			   event == RTE_ETH_EVENT_RECOVERY_SUCCESS ? 0 : event);
+  return 0;
+}
+
+void
+dpdk_watch_recovery (dpdk_device_t *xd)
+{
+  const enum rte_eth_event_type events[] = {
+    RTE_ETH_EVENT_INTR_RESET,
+    RTE_ETH_EVENT_ERR_RECOVERING,
+    RTE_ETH_EVENT_RECOVERY_SUCCESS,
+    RTE_ETH_EVENT_RECOVERY_FAILED,
+  };
+  for (u32 i = 0; i < ARRAY_LEN (events); i++)
+    {
+      int rv = rte_eth_dev_callback_register (xd->port_id, events[i], dpdk_recovery_event, 0);
+      if (rv)
+	dpdk_log_warn ("[%u] recovery event %u registration failed: %U", xd->port_id, events[i],
+		       format_dpdk_rte_err, rv);
+    }
+}
+
+int
+dpdk_recovery_busy (dpdk_device_t *xd)
+{
+  return xd->recovery_isolated || clib_atomic_load_acq_n (&dpdk_port_events[xd->port_id]);
+}
+
+static dpdk_device_t *
+dpdk_recovery_device (const vnet_recovery_target_t *target)
+{
+  return vec_elt_at_index (dpdk_main.devices, target->dev_instance);
+}
+
+static int
+dpdk_recovery_fault (const vnet_recovery_target_t *target)
+{
+  dpdk_device_t *xd = dpdk_recovery_device (target);
+  u32 event = clib_atomic_load_acq_n (&dpdk_port_events[xd->port_id]);
+  if (event)
+    return event == RTE_ETH_EVENT_INTR_RESET;
+  return xd->recovery_retryable && vec_len (xd->errors);
+}
+
+static clib_error_t *
+dpdk_check_reset_scope (dpdk_device_t *xd)
+{
+  struct rte_eth_dev_info target, peer;
+  if (rte_eth_dev_info_get (xd->port_id, &target) || !target.device)
+    return clib_error_return (0, "cannot determine reset scope for port %u", xd->port_id);
+  dpdk_portid_t port;
+  RTE_ETH_FOREACH_DEV (port)
+    {
+      if (port == xd->port_id)
+	continue;
+      if (rte_eth_dev_info_get (port, &peer) || !peer.device)
+	return clib_error_return (0, "cannot determine device for port %u", port);
+      if (peer.device == target.device)
+	return clib_error_return (0, "port %u shares reset device with port %u", xd->port_id, port);
+    }
+  return 0;
+}
+
+static clib_error_t *
+dpdk_recovery_check (const vnet_recovery_target_t *target)
+{
+  dpdk_device_t *xd = dpdk_recovery_device (target);
+  u32 event = clib_atomic_load_acq_n (&dpdk_port_events[xd->port_id]);
+  if (event && event != RTE_ETH_EVENT_INTR_RESET)
+    return clib_error_return (0, "port %u driver recovery %s", xd->port_id,
+			      event == RTE_ETH_EVENT_ERR_RECOVERING ? "in progress" : "failed");
+  if (!rte_eth_dev_is_valid_port (xd->port_id) || rte_eth_dev_is_removed (xd->port_id))
+    return clib_error_return (0, "DPDK port %u is unavailable", xd->port_id);
+  if (xd->sw_if_index != target->sw_if_index)
+    return clib_error_return (0, "expected a DPDK hardware interface");
+  return event == RTE_ETH_EVENT_INTR_RESET ? dpdk_check_reset_scope (xd) : 0;
+}
+
+static void
+dpdk_recovery_isolate (const vnet_recovery_target_t *target, int enable)
+{
+  dpdk_device_t *xd = dpdk_recovery_device (target);
+  if (enable == xd->recovery_isolated)
+    return;
+  clib_atomic_store_rel_n (&xd->recovery_isolated, enable);
+
+  /* Keep the file pool slots and worker assignments stable. An event already
+     dequeued on a worker is drained by the maintenance generation. */
+  dpdk_rx_queue_t *queue;
+  vec_foreach (queue, xd->rx_queues)
+    {
+      if (!queue->clib_file_registered)
+	continue;
+      clib_file_t *file = clib_file_get (&file_main, queue->clib_file_index);
+      file_main.file_update (file, enable ? UNIX_FILE_UPDATE_DELETE : UNIX_FILE_UPDATE_ADD);
+    }
+}
+
+static clib_error_t *
+dpdk_recover_addresses (dpdk_device_t *xd)
+{
+  ethernet_interface_t *interface = ethernet_get_interface (&ethernet_main, xd->hw_if_index);
+  ethernet_interface_address_t *address;
+  vec_foreach (address, interface->secondary_addrs)
+    {
+      struct rte_ether_addr mac;
+      clib_memcpy (&mac, address->mac.bytes, sizeof (mac));
+      int rv = rte_eth_dev_mac_addr_add (xd->port_id, &mac, 0);
+      if (rv && rv != -EEXIST)
+	return clib_error_return (0, "port %u cannot restore MAC address: %U", xd->port_id,
+				  format_dpdk_rte_err, rv);
+    }
+  return 0;
+}
+
+static clib_error_t *
+dpdk_recover_interrupts (dpdk_device_t *xd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  dpdk_rx_queue_t *queue;
+  vec_foreach (queue, xd->rx_queues)
+    {
+      if (queue->clib_file_index == (uword) ~0)
+	continue;
+      vnet_hw_if_rx_queue_t *rxq = vnet_hw_if_get_rx_queue (vnm, queue->queue_index);
+      int fd = rte_eth_dev_rx_intr_ctl_q_get_fd (xd->port_id, rxq->queue_id);
+      if (fd < 0)
+	return clib_error_return (0, "port %u missing interrupt for queue %u", xd->port_id,
+				  rxq->queue_id);
+      queue->efd = fd;
+      clib_file_get (&file_main, queue->clib_file_index)->file_descriptor = fd;
+      if (rxq->mode != VNET_HW_IF_RX_MODE_POLLING &&
+	  !(xd->flags & DPDK_DEVICE_FLAG_INT_UNMASKABLE) &&
+	  rte_eth_dev_rx_intr_enable (xd->port_id, rxq->queue_id))
+	return clib_error_return (0, "port %u failed to enable queue %u", xd->port_id,
+				  rxq->queue_id);
+    }
+  return 0;
+}
+
+static clib_error_t *
+dpdk_recover_vlan_filters (dpdk_device_t *xd)
+{
+  if (!xd->num_subifs || !xd->driver || !xd->driver->program_vlans)
+    return 0;
+
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, xd->hw_if_index);
+  int flags = rte_eth_dev_get_vlan_offload (xd->port_id);
+  if (flags < 0 || rte_eth_dev_set_vlan_offload (xd->port_id, flags | RTE_ETH_VLAN_FILTER_OFFLOAD))
+    return clib_error_return (0, "port %u cannot enable VLAN filters", xd->port_id);
+  u32 id, index;
+  hash_foreach (id, index, hw->sub_interface_sw_if_index_by_id, ({
+		  vnet_sw_interface_t *sub = vnet_get_sw_interface (vnm, index);
+		  if (sub->sub.eth.flags.one_tag &&
+		      rte_eth_dev_vlan_filter (xd->port_id, sub->sub.eth.outer_vlan_id, 1))
+		    return clib_error_return (0, "port %u cannot restore VLAN on subinterface %u",
+					      xd->port_id, id);
+		}));
+  return 0;
+}
+
+static clib_error_t *
+dpdk_recovery_stop (dpdk_device_t *xd)
+{
+  u32 *event = &dpdk_port_events[xd->port_id];
+  u32 previous = clib_atomic_cmp_and_swap (event, RTE_ETH_EVENT_INTR_RESET, 0);
+  if (previous == RTE_ETH_EVENT_INTR_RESET)
+    {
+      clib_error_t *error = dpdk_check_reset_scope (xd);
+      if (error)
+	{
+	  clib_atomic_cmp_and_swap (event, 0, RTE_ETH_EVENT_INTR_RESET);
+	  return error;
+	}
+      int rv = rte_eth_dev_reset (xd->port_id);
+      if (rv)
+	{
+	  clib_atomic_cmp_and_swap (event, 0, RTE_ETH_EVENT_INTR_RESET);
+	  return clib_error_return (0, "port %u reset failed: %U", xd->port_id, format_dpdk_rte_err,
+				    rv);
+	}
+      xd->port_started = 0;
+      dpdk_flow_entry_t *entry;
+      pool_foreach (entry, xd->flow_entries)
+	entry->handle = 0;
+      xd->flags &= ~DPDK_DEVICE_FLAG_ASYNC_FLOW_OFFLOAD;
+      return 0;
+    }
+  if (previous)
+    return clib_error_return (0, "port %u driver recovery interrupted reset", xd->port_id);
+
+  clib_error_t *error = dpdk_rebuild_flows (xd, 0);
+  if (error || !xd->port_started)
+    return error;
+  int rv = rte_eth_dev_stop (xd->port_id);
+  if (!rv)
+    {
+      xd->port_started = 0;
+      return 0;
+    }
+  dpdk_device_error (xd, "rte_eth_dev_stop", rv);
+  return clib_error_return (0, "port %u stop failed: %U", xd->port_id, format_dpdk_rte_err, rv);
+}
+
+static clib_error_t *
+dpdk_recovery_reset (const vnet_recovery_target_t *target)
+{
+  dpdk_device_t *xd = dpdk_recovery_device (target);
+  clib_error_t *error = dpdk_recovery_stop (xd);
+  if (error)
+    return error;
+  if (clib_atomic_load_acq_n (&dpdk_port_events[xd->port_id]))
+    return clib_error_return (0, "port %u reported a new recovery event", xd->port_id);
+  xd->flags &= ~DPDK_DEVICE_FLAG_PMD_INIT_FAIL;
+  /* An initial setup failure can precede the device admin callback. */
+  dpdk_device_flag_set (xd, DPDK_DEVICE_FLAG_ADMIN_UP,
+			vnet_sw_interface_is_admin_up (vnet_get_main (), xd->sw_if_index));
+  dpdk_device_setup (xd);
+  if (vec_len (xd->errors))
+    return clib_error_return (0, "%U", format_dpdk_device_errors, xd);
+
+  struct rte_eth_dev_info info;
+  int rv = rte_eth_dev_info_get (xd->port_id, &info);
+  if (rv)
+    return clib_error_return (0, "port %u cannot read queues: %U", xd->port_id, format_dpdk_rte_err,
+			      rv);
+  if (info.nb_rx_queues != xd->conf.n_rx_queues || info.nb_tx_queues != xd->conf.n_tx_queues)
+    return clib_error_return (0, "port %u queue count changed", xd->port_id);
+  if ((error = dpdk_recover_rss (xd, &info)))
+    return error;
+  if ((error = dpdk_recover_interrupts (xd)))
+    return error;
+  if ((error = dpdk_recover_addresses (xd)))
+    return error;
+  if ((error = dpdk_recover_vlan_filters (xd)))
+    return error;
+  if (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP)
+    dpdk_update_link_state (xd, vlib_time_now (vlib_get_main ()));
+  return dpdk_rebuild_flows (xd, 1);
+}
+
+static clib_error_t *
+dpdk_recovery_verify (const vnet_recovery_target_t *target)
+{
+  dpdk_device_t *xd = dpdk_recovery_device (target);
+  if (clib_atomic_load_acq_n (&dpdk_port_events[xd->port_id]))
+    return clib_error_return (0, "port %u reported a new recovery event", xd->port_id);
+  if (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP)
+    {
+      int promiscuous = rte_eth_promiscuous_get (xd->port_id);
+      if (promiscuous != !!(xd->flags & DPDK_DEVICE_FLAG_PROMISC))
+	return clib_error_return (0, "port %u failed to restore promiscuous mode", xd->port_id);
+      struct rte_eth_link link;
+      if (rte_eth_link_get_nowait (xd->port_id, &link))
+	return clib_error_return (0, "port %u cannot read link state", xd->port_id);
+    }
+  if (rte_eth_stats_get (xd->port_id, &xd->stats) == 0)
+    xd->last_stats = xd->stats;
+  if (!xd->xstats)
+    dpdk_counters_xstats_init (xd);
+  return 0;
+}
+
+const vnet_recovery_ops_t dpdk_recovery = {
+  .name = "dpdk",
+  .fault = dpdk_recovery_fault,
+  .check = dpdk_recovery_check,
+  .isolate = dpdk_recovery_isolate,
+  .reset = dpdk_recovery_reset,
+  .verify = dpdk_recovery_verify,
+};
 
 always_inline int
 dpdk_port_state_callback_inline (dpdk_portid_t port_id,

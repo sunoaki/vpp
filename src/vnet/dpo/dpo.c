@@ -581,6 +581,37 @@ dpo_stack_from_node (u32 child_node_index,
     vec_free(parent_indices);
 }
 
+clib_error_t *
+dpo_recover_from_node (u32 child_node, dpo_id_t *dpo, const dpo_id_t *parent, int apply)
+{
+    /* Changing parents can release the last reference to a live object.
+     * Only restore the graph slot for the parent already held by this DPO. */
+    if (!dpo_id_is_valid(parent) || dpo->dpoi_type != parent->dpoi_type ||
+        dpo->dpoi_index != parent->dpoi_index || dpo->dpoi_proto != parent->dpoi_proto)
+        return clib_error_return(0, "forwarding parent changed on node %u", child_node);
+
+    u32 *nodes = dpo_vfts[parent->dpoi_type].dv_get_next_node(parent);
+    u32 *node, edge = ~0;
+    vec_foreach(node, nodes)
+    {
+        edge = vlib_node_get_next(vlib_get_main(), child_node, *node);
+        if (edge == ~0)
+            break;
+    }
+    vec_free(nodes);
+    if (edge > 0xffff)
+        return clib_error_return(0, "missing forwarding edge on node %u", child_node);
+    if (!apply)
+        return 0;
+
+    dpo_id_t expected = *parent;
+    expected.dpoi_next_node = edge;
+    clib_atomic_store_rel_n(&dpo->as_u64, expected.as_u64);
+    if (clib_atomic_load_acq_n(&dpo->as_u64) != expected.as_u64)
+        return clib_error_return(0, "forwarding verification failed on node %u", child_node);
+    return 0;
+}
+
 static clib_error_t *
 dpo_module_init (vlib_main_t * vm)
 {

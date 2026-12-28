@@ -6,6 +6,7 @@
 #include <vnet/vnet.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/dev/dev.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/dev/log.h>
 #include <vnet/dev/counters.h>
 #include <vppinfra/unix.h>
@@ -138,7 +139,9 @@ vnet_dev_alloc (vlib_main_t *vm, vnet_dev_device_id_t id,
   if ((vnet_dev_process_create (vm, dev)) == VNET_DEV_OK)
     return dev;
 
-  vnet_dev_free (vm, dev);
+  hash_unset (dm->device_index_by_id, dev->device_id);
+  pool_put_index (dm->devices, dev->index);
+  clib_mem_free (dev);
   return 0;
 }
 
@@ -264,14 +267,18 @@ vnet_dev_reset (vlib_main_t *vm, vnet_dev_t *dev)
   return VNET_DEV_OK;
 }
 
-void
+vnet_dev_rv_t
 vnet_dev_detach (vlib_main_t *vm, vnet_dev_t *dev)
 {
+  foreach_vnet_dev_port (port, dev)
+    if (port->recovery_running ||
+	(port->interfaces && pool_elts (port->interfaces->secondary_interfaces)))
+      return VNET_DEV_ERR_ALREADY_IN_USE;
   foreach_vnet_dev_port (p, dev)
     if (p->interfaces)
       vnet_dev_port_if_remove (vm, p);
   vnet_dev_deinit (vm, dev);
-  vnet_dev_free (vm, dev);
+  return VNET_DEV_OK;
 }
 
 vnet_dev_rv_t
@@ -343,6 +350,86 @@ vnet_dev_dma_mem_free (vlib_main_t *vm, vnet_dev_t *dev, void *p)
       }
 }
 
+static int
+port_recovery_applies (const vnet_recovery_target_t *target)
+{
+  vnet_dev_port_t *port = vnet_dev_get_port_from_hw_if_index (target->hw_if_index);
+  return port && port->port_ops.stop && port->port_ops.start;
+}
+
+static clib_error_t *
+port_recovery_check (const vnet_recovery_target_t *target)
+{
+  vnet_dev_port_t *port = vnet_dev_get_port_from_dev_instance (target->dev_instance);
+  if (port->recovery_running)
+    return clib_error_return (0, "port recovery in progress");
+  if (pool_elts (port->interfaces->secondary_interfaces))
+    return clib_error_return (0, "secondary interfaces share the port queues");
+  if (!vnet_sw_interface_is_admin_up (vnet_get_main (), target->sw_if_index))
+    return clib_error_return (0, "port administratively down");
+  return 0;
+}
+
+static void
+port_isolate (const vnet_recovery_target_t *target, int enable)
+{
+  vnet_dev_port_t *port = vnet_dev_get_port_from_dev_instance (target->dev_instance);
+  clib_atomic_store_rel_n (&port->recovery_isolated, enable);
+  if (!enable)
+    {
+      foreach_vnet_dev_port_rx_queue (queue, port)
+	if (queue->enabled && queue->interrupt_mode)
+	  vlib_node_set_interrupt_pending (vlib_get_main_by_index (queue->rx_thread_index),
+					   vnet_dev_get_port_rx_node_index (port));
+    }
+}
+
+/* The maintenance loop already drained all accesses to this port. Keep the
+   existing queue assignments and graph nodes throughout the restart. */
+static vnet_dev_rv_t
+restart_port (vlib_main_t *vm, vnet_dev_port_t *port)
+{
+  if (port->started)
+    port->port_ops.stop (vm, port);
+  port->started = 0;
+  foreach_vnet_dev_port_rx_queue (queue, port)
+    queue->started = 0;
+  foreach_vnet_dev_port_tx_queue (queue, port)
+    queue->started = 0;
+  vnet_dev_rv_t result = port->port_ops.start (vm, port);
+  if (result == VNET_DEV_OK)
+    {
+      foreach_vnet_dev_port_rx_queue (queue, port)
+	queue->started = queue->enabled;
+      foreach_vnet_dev_port_tx_queue (queue, port)
+	queue->started = queue->enabled;
+      port->started = 1;
+    }
+  else
+    port->port_ops.stop (vm, port);
+  port->recovery_running = 0;
+  return result;
+}
+
+static clib_error_t *
+port_reset (const vnet_recovery_target_t *target)
+{
+  vnet_dev_port_t *port = vnet_dev_get_port_from_dev_instance (target->dev_instance);
+  port->recovery_running = 1;
+  vnet_dev_rv_t result = vnet_dev_process_call_port_op (vlib_get_main (), port, restart_port);
+  if (result != VNET_DEV_OK)
+    return clib_error_return (0, "port recovery failed: %U", format_vnet_dev_rv, result);
+  return 0;
+}
+
+static const vnet_recovery_ops_t port_recovery = {
+  .name = "native",
+  .applies = port_recovery_applies,
+  .check = port_recovery_check,
+  .isolate = port_isolate,
+  .reset = port_reset,
+};
+
 clib_error_t *
 vnet_dev_admin_up_down_fn (vnet_main_t *vnm, u32 hw_if_index, u32 flags)
 {
@@ -352,6 +439,8 @@ vnet_dev_admin_up_down_fn (vnet_main_t *vnm, u32 hw_if_index, u32 flags)
   vnet_dev_rv_t rv = VNET_DEV_OK;
   u32 is_up = (flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP) != 0;
 
+  if (p->recovery_running)
+    return clib_error_return (0, "port recovery in progress");
   if (is_up && p->started == 0)
     rv = vnet_dev_process_call_port_op (vm, p, vnet_dev_port_start);
   else if (!is_up && p->started)
@@ -537,11 +626,12 @@ vnet_dev_main_init (vlib_main_t *vm)
       driver->bus_index = bus_index;
       driver->ops = r->device.ops;
       dev_class = clib_mem_alloc (sizeof (vnet_device_class_t));
-      *dev_class = (vnet_device_class_t){
+      *dev_class = (vnet_device_class_t) {
 	.name = r->name,
 	.format_device_name = format_vnet_dev_interface_name,
 	.format_device = format_vnet_dev_interface_info,
 	.admin_up_down_function = vnet_dev_admin_up_down_fn,
+	.recovery = &port_recovery,
 	.rx_redirect_to_node = vnet_dev_set_interface_next_node,
 	.clear_counters = vnet_dev_clear_hw_interface_counters,
 	.mac_addr_change_function = vnet_dev_port_mac_change,

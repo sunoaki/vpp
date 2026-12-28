@@ -97,7 +97,7 @@ af_xdp_device_input_refill_db (vlib_main_t *vm, const vlib_node_runtime_t *node,
     }
 }
 
-static_always_inline void
+static_always_inline int
 af_xdp_device_input_refill_inline (vlib_main_t *vm, const vlib_node_runtime_t *node,
 				   af_xdp_device_t *ad, af_xdp_rxq_t *rxq)
 {
@@ -114,8 +114,9 @@ af_xdp_device_input_refill_inline (vlib_main_t *vm, const vlib_node_runtime_t *n
   n_alloc = xsk_prod_nb_free (&rxq->fq, 16);
   /* do not bother to allocate if too small */
   if (n_alloc < 16)
-    return;
+    return 1;
 
+  int empty = n_alloc == size;
   n_alloc = clib_min (n_alloc, ARRAY_LEN (bis));
   n_alloc = vlib_buffer_alloc_from_pool (vm, bis, n_alloc, ad->pool);
   n = xsk_ring_prod__reserve (&rxq->fq, n_alloc, &idx);
@@ -168,6 +169,7 @@ wrap_around:
     }
 
   af_xdp_device_input_refill_db (vm, node, ad, rxq, n_alloc);
+  return !empty || n_alloc != 0;
 }
 
 static_always_inline void
@@ -442,7 +444,7 @@ VLIB_NODE_FN (af_xdp_input_node)
   vec_foreach (p, pv)
     {
       af_xdp_device_t *ad = vec_elt_at_index (am->devices, p->dev_instance);
-      if ((ad->flags & AF_XDP_DEVICE_F_ADMIN_UP) == 0)
+      if (!(ad->flags & AF_XDP_DEVICE_F_ADMIN_UP) || vnet_hw_if_is_recovering (ad->hw_if_index))
 	continue;
       if (ad->flags & AF_XDP_DEVICE_F_MULTI_BUFFER)
 	n_rx += af_xdp_device_input_inline (vm, node, frame, ad, p->queue_id, /* is_mb */ 1);
@@ -489,13 +491,15 @@ af_xdp_device_input_reset (af_xdp_device_t *ad)
     af_xdp_device_input_drain_rxq (vm, vec_elt_at_index (ad->rxqs, i));
 }
 
-void
+int
 af_xdp_device_input_refill (af_xdp_device_t *ad)
 {
   vlib_main_t *vm = vlib_get_main ();
+  int ready = 1;
 
   for (u32 i = 0; i < ad->rxq_num; i++)
-    af_xdp_device_input_refill_inline (vm, 0, ad, vec_elt_at_index (ad->rxqs, i));
+    ready &= af_xdp_device_input_refill_inline (vm, 0, ad, vec_elt_at_index (ad->rxqs, i));
+  return ready;
 }
 #endif /* CLIB_MARCH_VARIANT */
 

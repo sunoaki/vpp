@@ -6,6 +6,7 @@
 #include <vnet/ip/format.h>
 #include <vnet/fib/fib_entry.h>
 #include <vnet/fib/fib_table.h>
+#include <vnet/interface/tunnel_recovery.h>
 #include <vnet/fib/fib_entry_track.h>
 #include <vnet/mfib/mfib_table.h>
 #include <vnet/adj/adj_mcast.h>
@@ -104,8 +105,11 @@ geneve_mac_change (vnet_hw_interface_t * hi,
   return (NULL);
 }
 
+static const vnet_recovery_ops_t geneve_recovery;
+
 VNET_DEVICE_CLASS (geneve_device_class, static) = {
   .name = "GENEVE",
+  .recovery = &geneve_recovery,
   .format_device_name = format_geneve_name,
   .format_tx_trace = format_geneve_encap_trace,
   .admin_up_down_function = geneve_interface_admin_up_down,
@@ -126,31 +130,63 @@ VNET_HW_INTERFACE_CLASS (geneve_hw_class) = {
   .build_rewrite = default_build_rewrite,
 };
 
-static void
-geneve_tunnel_restack_dpo (geneve_tunnel_t * t)
+static vnet_tunnel_forwarding_t
+geneve_forwarding (geneve_tunnel_t *tunnel)
 {
-  dpo_id_t dpo = DPO_INVALID;
-  u32 encap_index = ip46_address_is_ip4 (&t->remote) ?
-    geneve4_encap_node.index : geneve6_encap_node.index;
-  fib_forward_chain_type_t forw_type = ip46_address_is_ip4 (&t->remote) ?
-    FIB_FORW_CHAIN_TYPE_UNICAST_IP4 : FIB_FORW_CHAIN_TYPE_UNICAST_IP6;
-
-  fib_entry_contribute_forwarding (t->fib_entry_index, forw_type, &dpo);
-
-  /* geneve uses the flow hash as the udp source port
-   * hence the packet's hash is unknown at this time.
-   * However, we can still skip single bucket load balance dpo's */
-  while (DPO_LOAD_BALANCE == dpo.dpoi_type)
-    {
-      load_balance_t *lb = load_balance_get (dpo.dpoi_index);
-      if (lb->lb_n_buckets > 1)
-	break;
-
-      dpo_copy (&dpo, load_balance_get_bucket_i (lb, 0));
-    }
-  dpo_stack_from_node (encap_index, &t->next_dpo, &dpo);
-  dpo_reset (&dpo);
+  return (vnet_tunnel_forwarding_t) {
+    .destination = &tunnel->remote,
+    .entry = tunnel->fib_entry_index,
+    .fib_index = tunnel->encap_fib_index,
+    .encap_node =
+      ip46_address_is_ip4 (&tunnel->remote) ? geneve4_encap_node.index : geneve6_encap_node.index,
+    .next = &tunnel->next_dpo,
+    .skip_single_bucket = 1,
+  };
 }
+
+static void
+geneve_tunnel_restack_dpo (geneve_tunnel_t *tunnel)
+{
+  vnet_tunnel_forwarding_t forwarding = geneve_forwarding (tunnel);
+  vnet_tunnel_restack (&forwarding);
+}
+
+static int
+geneve_recovery_applies (const vnet_recovery_target_t *target)
+{
+  if (pool_is_free_index (geneve_main.tunnels, target->dev_instance))
+    return 0;
+  const geneve_tunnel_t *tunnel = pool_elt_at_index (geneve_main.tunnels, target->dev_instance);
+  return tunnel->sw_if_index == target->sw_if_index && tunnel->hw_if_index == target->hw_if_index &&
+	 !ip46_address_is_multicast (&tunnel->remote);
+}
+
+static clib_error_t *
+geneve_recover (const vnet_recovery_target_t *target, int apply)
+{
+  geneve_tunnel_t *tunnel = pool_elt_at_index (geneve_main.tunnels, target->dev_instance);
+  vnet_tunnel_forwarding_t forwarding = geneve_forwarding (tunnel);
+  return vnet_tunnel_recover (&forwarding, apply);
+}
+
+static clib_error_t *
+geneve_recovery_check (const vnet_recovery_target_t *target)
+{
+  return geneve_recover (target, 0);
+}
+
+static clib_error_t *
+geneve_recovery_reset (const vnet_recovery_target_t *target)
+{
+  return geneve_recover (target, 1);
+}
+
+static const vnet_recovery_ops_t geneve_recovery = {
+  .name = "geneve",
+  .applies = geneve_recovery_applies,
+  .check = geneve_recovery_check,
+  .reset = geneve_recovery_reset,
+};
 
 static geneve_tunnel_t *
 geneve_tunnel_from_fib_node (fib_node_t * node)

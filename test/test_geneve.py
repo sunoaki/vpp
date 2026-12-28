@@ -14,6 +14,7 @@ from scapy.contrib.geneve import GENEVE
 import util
 from vpp_ip_route import VppIpRoute, VppRoutePath
 from vpp_ip import INVALID_INDEX
+from vpp_interface import recover_interface_driver
 
 
 @unittest.skipIf("geneve" in config.excluded_plugins, "Exclude GENEVE plugin tests")
@@ -299,6 +300,7 @@ class TestGeneveL3(VppTestCase):
         self.vapi.sw_interface_add_del_address(
             sw_if_index=r.sw_if_index, prefix="10.0.0.1/24"
         )
+        recover_interface_driver(self, r.sw_if_index)
 
         pkt = (
             Ether(src=self.pg0.remote_mac, dst="d0:0b:ee:d0:00:00")

@@ -9,6 +9,7 @@
 
 #include <vlib/vlib.h>
 #include <vlib/unix/unix.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/vnet.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/gso/gro_func.h>
@@ -975,6 +976,12 @@ VNET_DEVICE_CLASS_TX_FN (virtio_device_class) (vlib_main_t * vm,
   int packed = vif->is_packed;
   u16 n_vectors = frame->n_vectors;
 
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (vif->hw_if_index)))
+    {
+      vlib_buffer_free (vm, buffers, frame->n_vectors);
+      return frame->n_vectors;
+    }
+
   if (tf->shared_queue)
     clib_spinlock_lock (&vring->lockp);
 
@@ -1132,7 +1139,36 @@ virtio_add_del_mac_address (vnet_hw_interface_t *hi, const u8 *address, u8 is_ad
   return error;
 }
 
+static clib_error_t *
+virtio_recover (const vnet_recovery_target_t *target)
+{
+  virtio_if_t *vif = pool_elt_at_index (virtio_main.interfaces, target->dev_instance);
+  vlib_main_t *vm = vlib_get_main ();
+  u8 status = virtio_pci_get_status (vm, vif);
+  if (!(status & VIRTIO_CONFIG_STATUS_DRIVER_OK) ||
+      (status & (VIRTIO_CONFIG_STATUS_DEVICE_NEEDS_RESET | VIRTIO_CONFIG_STATUS_FAILED)))
+    return clib_error_return (0, "virtio device requires hardware reset");
+  vnet_virtio_vring_t *ring;
+  vec_foreach (ring, vif->rxq_vrings)
+    {
+      if (!vif->support_int_mode || ring->mode == VNET_HW_IF_RX_MODE_POLLING)
+	virtio_set_rx_polling (vif, ring);
+      else
+	virtio_set_rx_interrupt (vif, ring);
+      virtio_kick (vm, ring, vif);
+    }
+  vec_foreach (ring, vif->txq_vrings)
+    virtio_kick (vm, ring, vif);
+  return 0;
+}
+
+static const vnet_recovery_ops_t virtio_recovery = {
+  .name = "virtio",
+  .reset = virtio_recover,
+};
+
 VNET_DEVICE_CLASS (virtio_device_class) = {
+  .recovery = &virtio_recovery,
   .name = "virtio",
   .format_device_name = format_virtio_device_name,
   .format_device = format_virtio_device,

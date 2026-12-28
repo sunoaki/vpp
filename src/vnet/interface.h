@@ -295,6 +295,8 @@ typedef struct _vnet_device_class
   /* Function to bring device administratively up/down. */
   vnet_interface_function_t *admin_up_down_function;
 
+  const struct vnet_recovery_ops *recovery;
+
   /* Function to call when sub-interface is added/deleted */
   vnet_subif_add_del_function_t *subif_add_del_function;
 
@@ -834,6 +836,8 @@ typedef struct vnet_hw_interface_t
 
   /* tx queues */
   u32 *tx_queue_indices;
+
+  u8 recovery_isolated;
 
   /* numa node that hardware device connects to */
   u8 numa_node;

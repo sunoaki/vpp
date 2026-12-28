@@ -8,6 +8,7 @@
 #include <vlib/unix/unix.h>
 #include <vnet/bonding/node.h>
 #include <lacp/node.h>
+#include <lacp/recovery.h>
 
 static int
 lacp_set_port_selected (vlib_main_t *vm, bond_if_t *bif, member_if_t *mif)
@@ -30,8 +31,9 @@ lacp_set_port_selected (vlib_main_t *vm, bond_if_t *bif, member_if_t *mif)
     {
       p = *vec_elt_at_index (bif->active_members, 0);
       mif2 = bond_get_member_by_sw_if_index (p);
-      if (mif2 && ((mif2->partner.key != mif->partner.key) ||
-		   memcmp (mif2->partner.system, mif->partner.system, 6)))
+      if (mif2 && !lacp_member_isolated (mif2) &&
+	  ((mif2->partner.key != mif->partner.key) ||
+	   memcmp (mif2->partner.system, mif->partner.system, 6)))
 	{
 	  mif->selected = LACP_PORT_UNSELECTED;
 	  lacp_machine_dispatch (&lacp_mux_machine, vm, mif,
@@ -73,7 +75,7 @@ lacp_selection_logic (vlib_main_t *vm, member_if_t *mif)
   vec_foreach (sw_if_index, bif->members)
   {
     mif2 = bond_get_member_by_sw_if_index (*sw_if_index);
-    if (mif2 && (mif2->actor.state & LACP_STATE_SYNCHRONIZATION) &&
+    if (mif2 && !lacp_member_isolated (mif2) && (mif2->actor.state & LACP_STATE_SYNCHRONIZATION) &&
 	(mif2->ready_n == 0))
       goto out;
   }
@@ -81,7 +83,7 @@ lacp_selection_logic (vlib_main_t *vm, member_if_t *mif)
   vec_foreach (sw_if_index, bif->members)
   {
     mif2 = bond_get_member_by_sw_if_index (*sw_if_index);
-    if (mif2)
+    if (mif2 && !lacp_member_isolated (mif2))
       {
 	mif2->ready = 1;
 	if (mif2->selected == LACP_PORT_SELECTED)

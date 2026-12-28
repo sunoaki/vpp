@@ -25,13 +25,15 @@
 #include <af_packet/af_packet.h>
 #include <vnet/devices/virtio/virtio_std.h>
 #include <vnet/devices/netlink.h>
+#include <vnet/interface/recovery.h>
 
 #define foreach_af_packet_tx_func_error                                                            \
   _ (FRAME_NOT_READY, "tx frame not ready")                                                        \
   _ (TXRING_EAGAIN, "tx sendto temporary failure")                                                 \
   _ (TXRING_FATAL, "tx sendto fatal failure")                                                      \
   _ (TXRING_OVERRUN, "tx ring overrun")                                                            \
-  _ (FRAME_TOO_LARGE, "tx frame exceeds the ring frame size -- packet drop")
+  _ (FRAME_TOO_LARGE, "tx frame exceeds the ring frame size -- packet drop")                       \
+  _ (ISOLATED, "interface isolated for recovery")
 
 typedef enum
 {
@@ -457,6 +459,12 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
   vnet_interface_output_runtime_t *rd = (void *) node->runtime_data;
   af_packet_if_t *apif =
     pool_elt_at_index (apm->interfaces, rd->dev_instance);
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (apif->hw_if_index)))
+    {
+      vlib_buffer_free (vm, buffers, n_left);
+      vlib_error_count (vm, node->node_index, AF_PACKET_TX_ERROR_ISOLATED, n_left);
+      return 0;
+    }
   u16 queue_id = tf->queue_id;
   af_packet_queue_t *tx_queue = vec_elt_at_index (apif->tx_queues, queue_id);
   u32 block = 0, frame_size = 0, frame_num = 0, tx_frame = 0;
@@ -675,7 +683,7 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
 	      vlib_log_err (apm->log_class,
 			    "af_packet_%s sendto failed: %d %s",
 			    apif->host_if_name, errno, strerror (errno));
-	      /* TODO attempt to reattach */
+	      clib_atomic_store_rel_n (&tx_queue->tx_fault, 1);
 	    }
 	  else
 	    {
@@ -692,6 +700,8 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
 
 	  vlib_error_count (vm, node->node_index, counter, 1);
 	}
+      else if (PREDICT_FALSE (clib_atomic_load_relax_n (&tx_queue->tx_fault)))
+	clib_atomic_store_rel_n (&tx_queue->tx_fault, 0);
     }
 
   if (tf->shared_queue)
@@ -869,8 +879,67 @@ af_packet_interface_rx_mode_change (vnet_main_t *vnm, u32 hw_if_index, u32 qid,
   return 0;
 }
 
+#ifndef CLIB_MARCH_VARIANT
+static int
+af_packet_tx_fault (const vnet_recovery_target_t *target)
+{
+  af_packet_if_t *apif = pool_elt_at_index (af_packet_main.interfaces, target->dev_instance);
+  af_packet_queue_t *queue;
+  vec_foreach (queue, apif->tx_queues)
+    if (clib_atomic_load_acq_n (&queue->tx_fault))
+      return 1;
+  return 0;
+}
+
+static clib_error_t *
+af_packet_check_sockets (const vnet_recovery_target_t *target)
+{
+  af_packet_if_t *apif = pool_elt_at_index (af_packet_main.interfaces, target->dev_instance);
+  if (!apif->is_admin_up || apif->host_if_index <= 0 || !apif->num_txqs)
+    return clib_error_return (0, "AF_PACKET requires an active host interface with TX queues");
+
+  int *fd;
+  vec_foreach (fd, apif->fds)
+    {
+      struct sockaddr_ll address = {};
+      socklen_t length = sizeof (address);
+      if (getsockname (*fd, (struct sockaddr *) &address, &length))
+	return clib_error_return_unix (0, "AF_PACKET getsockname fd %d", *fd);
+      if (address.sll_family != AF_PACKET || address.sll_ifindex != apif->host_if_index)
+	return clib_error_return (0, "AF_PACKET fd %d lost host binding", *fd);
+    }
+  return 0;
+}
+
+static clib_error_t *
+af_packet_kick_tx (const vnet_recovery_target_t *target)
+{
+  af_packet_if_t *apif = pool_elt_at_index (af_packet_main.interfaces, target->dev_instance);
+  af_packet_queue_t *queue;
+  vec_foreach (queue, apif->tx_queues)
+    {
+      if (sendto (queue->fd, NULL, 0, MSG_DONTWAIT, NULL, 0) < 0)
+	return clib_error_return_unix (0, "AF_PACKET TX wakeup fd %d", queue->fd);
+      queue->is_tx_pending = 0;
+      clib_atomic_store_rel_n (&queue->tx_fault, 0);
+    }
+  return 0;
+}
+
+static const vnet_recovery_ops_t af_packet_recovery = {
+  .name = "af-packet-tx-wakeup",
+  .fault = af_packet_tx_fault,
+  .check = af_packet_check_sockets,
+  .reset = af_packet_kick_tx,
+  .verify = af_packet_check_sockets,
+};
+#endif
+
 VNET_DEVICE_CLASS (af_packet_device_class) = {
   .name = "af-packet",
+#ifndef CLIB_MARCH_VARIANT
+  .recovery = &af_packet_recovery,
+#endif
   .format_device_name = format_af_packet_device_name,
   .format_device = format_af_packet_device,
   .format_tx_trace = format_af_packet_tx_trace,

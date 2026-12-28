@@ -385,6 +385,8 @@ typedef struct vnet_dev_port
   u8 link_up : 1;
   u8 promisc : 1;
   u8 rx_node_assigned : 1;
+  u8 recovery_isolated;
+  u8 recovery_running;
   vnet_dev_counter_main_t *counter_main;
   vnet_dev_queue_config_t rx_queue_config;
   vnet_dev_queue_config_t tx_queue_config;
@@ -616,7 +618,7 @@ vnet_dev_op_no_rv_t vnet_dev_free;
 vnet_dev_op_t vnet_dev_init;
 vnet_dev_op_no_rv_t vnet_dev_deinit;
 vnet_dev_op_t vnet_dev_reset;
-vnet_dev_op_no_rv_t vnet_dev_detach;
+vnet_dev_op_t vnet_dev_detach;
 __clib_export vnet_dev_rv_t vnet_dev_port_add (vlib_main_t *, vnet_dev_t *, vnet_dev_port_id_t,
 					       vnet_dev_port_add_args_t *);
 __clib_export vnet_dev_rv_t vnet_dev_dma_mem_alloc (vlib_main_t *, vnet_dev_t *, u32, u32, void **,

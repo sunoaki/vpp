@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Inspect instrumented VPP binaries and build signed live patches."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def run(command, *, cwd=None, env=None):
+    result = subprocess.run(
+        command, check=True, timeout=120, stdout=subprocess.PIPE, cwd=cwd, env=env
+    )
+    return result.stdout
+
+
+def records(data):
+    for line in data.replace(b"\0", b"").decode().splitlines():
+        kind, name, detail = line.split("\t", 2)
+        yield {"kind": kind, "name": name, "detail": detail}
+
+
+def read_inventory(images):
+    with tempfile.TemporaryDirectory() as directory:
+        copy = Path(directory) / "image"
+        section = Path(directory) / "inventory"
+        for image in images:
+            # Always specify a separate output. objcopy otherwise overwrites input.
+            section.unlink(missing_ok=True)
+            run(
+                [
+                    "objcopy",
+                    "--dump-section",
+                    f".vpp_livepatch={section}",
+                    image.resolve(),
+                    copy,
+                ]
+            )
+            if not section.exists():
+                raise ValueError(f"{image} has no live patch inventory")
+            for row in records(section.read_bytes()):
+                yield {"image": str(image), **row}
+
+
+def inventory(args):
+    for row in read_inventory(args.images):
+        if args.inline and (row["kind"] != "inline" or row["detail"] != args.inline):
+            continue
+        print(json.dumps(row))
+
+
+def build_id(path):
+    value = path.read_bytes().removesuffix(b"\n")
+    if not re.fullmatch(b"[0-9a-f]{32}", value):
+        raise ValueError(f"{path} must contain a 32-digit lowercase hex build ID")
+    return value
+
+
+def inline_targets(args, build):
+    callers = set()
+    entries = defaultdict(list)
+    for image in args.images:
+        identities = set()
+        for row in read_inventory([image]):
+            kind, name, detail = row["kind"], row["name"], row["detail"]
+            if kind == "build":
+                identities.add(detail)
+            elif kind == "inline" and detail == args.inline:
+                callers.add(name)
+            elif kind in ("function", "node", "excluded"):
+                entries[name].append((kind, detail))
+        if identities != {build.decode()}:
+            raise ValueError(f"{image}: missing or mismatched build ID")
+    if not callers:
+        raise ValueError(f"no recorded inline callers of {args.inline}")
+    targets = {}
+    for index, name in enumerate(sorted(callers)):
+        if len(entries[name]) != 1 or entries[name][0][0] != "function":
+            raise ValueError(f"ambiguous or unsupported caller {name}: {entries[name]}")
+        targets[name] = (f"vpp_patch_caller_{index}", entries[name][0][1])
+    return targets
+
+
+def compiler_flags(entry, build):
+    source = entry["file"]
+    command = entry.get("arguments") or shlex.split(entry["command"])
+    if not any(arg.startswith("-fpass-plugin=") for arg in command):
+        return None
+    if f'-DVPP_PATCH_BUILD="{build.decode()}"' not in command:
+        raise ValueError(f"{source}: compilation database build ID mismatch")
+    if "-c" not in command or source not in command or command.count("-o") != 1:
+        raise ValueError(f"{source}: expected a CMake compile command")
+    if any(arg.startswith(("@", "-M", "-save-temps")) for arg in command):
+        raise ValueError(f"{source}: unsupported compiler output or response file")
+    flags = list(command)
+    output = flags.index("-o")
+    original = Path(entry["directory"]) / flags[output + 1]
+    del flags[output : output + 2]
+    return original, flags
+
+
+def compile_units(args, build, targets):
+    by_source = defaultdict(dict)
+    for name, (symbol, _) in targets.items():
+        by_source[name.rsplit("@", 1)[0]][name] = symbol
+    for entry in json.loads(args.compile_commands.read_text()):
+        directory = Path(entry["directory"])
+        source = entry["file"]
+        unit = (
+            source.rsplit("/src/", 1)[-1]
+            if "/src/" in source
+            else source.removeprefix("src/")
+        )
+        if unit not in by_source:
+            continue
+        if (directory / source).resolve() == args.output.resolve():
+            raise ValueError("output must be separate from the inputs")
+        result = compiler_flags(entry, build)
+        if result is None:
+            continue
+        _, flags = result
+        request = "\n".join(
+            f"{name}\t{symbol}" for name, symbol in by_source[unit].items()
+        )
+        yield directory, flags, request
+
+
+def extract_objects(args, build, directory, targets):
+    objects = []
+    found = set()
+    for index, (cwd, command, request) in enumerate(
+        compile_units(args, build, targets)
+    ):
+        obj = directory / f"caller-{index}.o"
+        env = dict(os.environ, VPP_LIVEPATCH_REBUILD=request, CCACHE_DISABLE="1")
+        run([*command, "-fPIC", "-o", obj], cwd=cwd, env=env)
+        matched = False
+        identities = set()
+        for row in read_inventory([obj]):
+            if row["kind"] == "build":
+                identities.add(row["detail"])
+                continue
+            name = row["name"]
+            if row["kind"] != "replacement" or name not in targets or name in found:
+                raise ValueError(f"unexpected or duplicate replacement {name}")
+            if row["detail"] != targets[name][1]:
+                raise ValueError(f"incompatible replacement ABI for {name}")
+            found.add(name)
+            matched = True
+        if identities != {build.decode()}:
+            raise ValueError(f"{obj}: compiler plugin build ID mismatch")
+        if matched:
+            objects.append(obj)
+    missing = targets.keys() - found
+    if missing:
+        raise ValueError(f"missing replacements: {', '.join(sorted(missing))}")
+    return objects
+
+
+def descriptor(path, patch_id, targets):
+    lines = ["#include <vlib/livepatch/patch.h>"]
+    for symbol, _ in targets.values():
+        lines.append(
+            f'extern __attribute__((visibility("hidden"))) void {symbol}(void);'
+        )
+    lines.append("static const vpp_patch_target_t callers[] = {")
+    for name, (symbol, abi) in targets.items():
+        lines.append(f"  {{{json.dumps(name)}, {json.dumps(abi)}, {symbol}}},")
+    lines.extend(
+        [
+            "};",
+            f'_Static_assert({len(targets)} <= VPP_LIVEPATCH_LIMIT, "too many callers");',
+            "const vpp_patch_t vpp_livepatch_descriptor = {",
+            f'  .abi = VPP_LIVEPATCH_ABI, .id = "{patch_id}", .build = VPP_PATCH_BUILD,',
+            f"  .count = {len(targets)}, .targets = callers,",
+            "};",
+        ]
+    )
+    path.write_text("\n".join(lines) + "\n")
+
+
+def compile_patch(args, build, image):
+    objects = []
+    if args.source:
+        source = args.source.resolve()
+    else:
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}", args.id):
+            raise ValueError("invalid patch id")
+        targets = (
+            args.targets if hasattr(args, "targets") else inline_targets(args, build)
+        )
+        objects = extract_objects(args, build, image.parent, targets)
+        source = image.parent / "descriptor.c"
+        descriptor(source, args.id, getattr(args, "bindings", targets))
+    command = [
+        args.cc,
+        "-shared",
+        "-nostdlib",
+        "-fPIC",
+        "-fvisibility=hidden",
+        "-O2",
+        "-Werror",
+        "-Wl,-z,relro,-z,now",
+        f'-DVPP_PATCH_BUILD="{build.decode()}"',
+    ]
+    for include in args.include:
+        command.extend(["-I", include])
+    run([*command, "-o", image, source, *objects])
+
+
+def check_patch(image):
+    if image.stat().st_size + 96 > 64 << 20:
+        raise ValueError("patch package exceeds 64 MiB")
+    dynamic = run(["readelf", "--dynamic", "--wide", image])
+    if re.search(
+        rb"\((?:INIT|FINI|INIT_ARRAY|PREINIT_ARRAY|FINI_ARRAY|NEEDED)\)", dynamic
+    ):
+        raise ValueError("patch must have no dependencies, constructors or destructors")
+    symbols = run(["readelf", "--dyn-syms", "--wide", image]).decode()
+    for line in symbols.splitlines():
+        fields = line.split()
+        if (
+            len(fields) == 8
+            and fields[3:6] == ["OBJECT", "GLOBAL", "DEFAULT"]
+            and fields[6] != "UND"
+            and fields[7] == "vpp_livepatch_descriptor"
+        ):
+            return
+    raise ValueError("patch must export vpp_livepatch_descriptor")
+
+
+def sign(payload, key):
+    signature = run(
+        ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", payload]
+    )
+    if len(signature) != 64:
+        raise ValueError("expected a 64-byte Ed25519 signature")
+    return signature
+
+
+def build_patch(args):
+    build = build_id(args.build_id)
+    inputs = [args.source] if args.source else [args.compile_commands, *args.images]
+    for path in (args.build_id, args.key, *inputs):
+        if args.output.resolve() == path.resolve():
+            raise ValueError("output must be separate from the inputs")
+    with tempfile.TemporaryDirectory(dir=args.output.parent.resolve()) as directory:
+        image = Path(directory) / "patch.so"
+        payload = Path(directory) / "payload"
+        package = Path(directory) / "package"
+        compile_patch(args, build, image)
+        check_patch(image)
+        payload.write_bytes(build + image.read_bytes())
+        package.write_bytes(sign(payload, args.key) + payload.read_bytes())
+        package.replace(args.output)
+
+
+def git(*args):
+    return run(["git", *args])
+
+
+def target_commit(value):
+    if not re.fullmatch("[0-9a-fA-F]{4,64}", value):
+        raise ValueError("expected a hexadecimal commit ID")
+    commit = git("rev-parse", "--verify", f"{value}^{{commit}}").decode().strip()
+    if not commit.startswith(value.lower()):
+        raise ValueError("expected a commit ID, not a tag or branch")
+    return commit
+
+
+def new_baseline(commit, destination):
+    if not git("ls-tree", commit, "src/cmake/livepatch.cmake"):
+        raise ValueError(
+            "target predates live patch support; deploy an instrumented VPP first"
+        )
+    destination.mkdir(parents=True)
+    source = destination / "source"
+    build = destination / "build"
+    try:
+        source.mkdir()
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(
+                ["git", "archive", commit], stdout=archive, check=True, timeout=120
+            )
+            archive.seek(0)
+            subprocess.run(
+                ["tar", "-xf", "-", "-C", source],
+                stdin=archive,
+                check=True,
+                timeout=120,
+            )
+        version = git("describe", "--always", "--long", "--match", "v*", commit)
+        if not version.startswith(b"v"):
+            version = f"0.0.0-1-g{commit[:12]}\n".encode()
+        (source / "src/scripts/.version").write_bytes(version)
+        command = [
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            source / "src",
+            "-B",
+            build,
+            "-DCMAKE_C_COMPILER=clang-19",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DVPP_ENABLE_LIVEPATCH=ON",
+        ]
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(destination))
+        for variable in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "VPP_LIVEPATCH_REBUILD",
+            "LIVEPATCH_SIGNING_KEY",
+        ):
+            env.pop(variable, None)
+        subprocess.run(command, check=True, timeout=300, env=env)
+        subprocess.run(["cmake", "--build", build], check=True, timeout=7200, env=env)
+        build_id(build / "livepatch-build-id")
+        (build / "livepatch-commit").write_text(commit + "\n")
+        return build
+    finally:
+        if not (build / "livepatch-commit").exists():
+            shutil.rmtree(destination)
+
+
+def baseline(commit, root):
+    override = os.getenv("LIVEPATCH_BUILD_DIR")
+    destination = root / "build-livepatch/targets" / commit
+    candidates = (
+        [Path(override)]
+        if override
+        else [
+            root / "build-vpp-native/vpp",
+            root / "build-vpp_debug-native/vpp",
+            destination / "build",
+        ]
+    )
+    matches = []
+    for directory in candidates:
+        marker = directory / "livepatch-commit"
+        if marker.is_file() and marker.read_text().strip() == commit:
+            matches.append(directory.resolve())
+    if len(matches) == 1:
+        return matches[0]
+    if override or matches:
+        raise ValueError("select one matching target build using LIVEPATCH_BUILD_DIR")
+    print(
+        "Creating a separate release build. Its patch only works with this new image.",
+        file=sys.stderr,
+    )
+    return new_baseline(commit, destination)
+
+
+def changed_sources(commit):
+    diff = git("diff", "--no-renames", "--name-only", "-z", commit, "--", "src")
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z", "--", "src")
+    paths = {
+        Path(os.fsdecode(name)) for name in (diff + untracked).split(b"\0") if name
+    }
+    changes = set()
+    for path in sorted(paths):
+        if path.suffix in {".rst", ".md"} or path.name == "FEATURE.yaml":
+            continue
+        if (
+            path.suffix not in {".c", ".h"}
+            or not path.is_file()
+            or path.is_symlink()
+            or not git("ls-tree", commit, "--", path)
+        ):
+            raise ValueError(f"unsupported addition, deletion or non-C change: {path}")
+        changes.add(path.relative_to("src"))
+    if not changes:
+        raise ValueError("no C source changes against the target commit")
+    return changes
+
+
+def snapshot(commit, paths, directory):
+    roots = {"original": [], "corrected": []}
+    digest = hashlib.sha256()
+    for index, name in enumerate(sorted(paths)):
+        path = Path("src") / name
+        original = git("show", f"{commit}:{path}")
+        corrected = path.read_bytes()
+        digest.update(os.fsencode(name) + b"\0" + hashlib.sha256(corrected).digest())
+        for kind, content in (("original", original), ("corrected", corrected)):
+            copy = directory / f"{kind}-{index}"
+            copy.write_bytes(content)
+            roots[kind].append(
+                {"type": "file", "name": str(name), "external-contents": str(copy)}
+            )
+    return roots, digest.hexdigest()
+
+
+def overlays(build, roots, directory):
+    cache = (build / "CMakeCache.txt").read_text()
+    match = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", cache, re.M)
+    if not match:
+        raise ValueError("missing CMake source directory")
+    source = Path(match[1])
+    for kind, files in roots.items():
+        for item in files:
+            item["name"] = str(source / item["name"])
+        config = {"version": 0, "use-external-names": False, "roots": files}
+        (directory / kind).write_text(json.dumps(config))
+    return source
+
+
+def header_users(build, source, paths):
+    headers = {source / name for name in paths if name.suffix == ".h"}
+    users = defaultdict(set)
+    if not headers:
+        return users
+    deps = run(["ninja", "-t", "deps"], cwd=build).decode().splitlines()
+    obj = None
+    for line in deps:
+        if ": #deps " in line:
+            obj = build / line.split(": #deps ", 1)[0]
+        elif line.startswith("    ") and obj:
+            header = build / line.strip()
+            if header in headers:
+                users[obj].add(header.relative_to(source))
+    return users
+
+
+def changed_units(build, source, paths):
+    users = header_users(build, source, paths)
+    database = json.loads((build / "compile_commands.json").read_text())
+    identity = build_id(build / "livepatch-build-id")
+    seen = set()
+    for entry in database:
+        path = Path(entry["directory"]) / entry["file"]
+        if not path.is_relative_to(source) or path.suffix != ".c":
+            continue
+        name = path.relative_to(source)
+        if name not in paths and not users:
+            continue
+        result = compiler_flags(entry, identity)
+        if not result:
+            continue
+        obj, command = result
+        if name not in paths and obj not in users:
+            continue
+        seen.add(name)
+        seen.update(users.get(obj, ()))
+        yield entry, obj, command
+    if paths - seen:
+        raise ValueError(
+            f"no instrumented target for {', '.join(map(str, sorted(paths - seen)))}"
+        )
+
+
+@dataclass
+class Inventory:
+    bodies: dict = field(default_factory=dict)
+    entries: dict = field(default_factory=dict)
+    data: dict = field(default_factory=dict)
+    layouts: dict = field(default_factory=dict)
+
+
+def object_inventory(obj, identity):
+    contents = Inventory()
+    builds = set()
+    for row in read_inventory([obj]):
+        kind, name, detail = row["kind"], row["name"], row["detail"]
+        if kind == "build":
+            builds.add(detail)
+        elif kind == "body":
+            contents.bodies[name] = detail
+        elif kind in ("function", "excluded", "node"):
+            contents.entries[name] = (kind, detail)
+        elif kind == "global":
+            contents.data[name] = detail
+        elif kind == "layout":
+            contents.layouts[name] = detail
+    if (
+        builds != {identity}
+        or len(contents.layouts) != 1
+        or not contents.bodies
+        or contents.entries.keys() != contents.bodies.keys()
+    ):
+        raise ValueError(f"{obj}: incomplete or incompatible target inventory")
+    return contents
+
+
+@dataclass
+class Delta:
+    changed: dict = field(default_factory=dict)
+    variants: list = field(default_factory=list)
+    refused: list = field(default_factory=list)
+
+    def compare(self, before, after, variant):
+        if before.layouts != after.layouts:
+            self.refused.append(
+                f"changed structure layout: {next(iter(before.layouts))}"
+            )
+        for name in sorted(before.data.keys() | after.data.keys()):
+            if before.data.get(name) != after.data.get(name):
+                self.refused.append(f"changed global data: {name}")
+        for name in sorted(before.entries.keys() | after.entries.keys()):
+            if name not in before.entries:
+                self.refused.append(f"added: {name}")
+            elif name not in after.entries:
+                self.refused.append(f"removed: {name}")
+            elif before.entries[name] != after.entries[name]:
+                self.refused.append(f"changed ABI or registration: {name}")
+            elif before.bodies[name] != after.bodies[name]:
+                self.select(name, before.entries[name], variant)
+
+    def select(self, name, entry, variant):
+        kind, detail = entry
+        if kind == "node" and variant:
+            self.variants.append((name, variant))
+        elif kind == "excluded" or detail == "-":
+            self.refused.append(f"excluded: {name} ({detail})")
+        elif name in self.changed:
+            self.refused.append(f"ambiguous: {name}")
+        else:
+            self.changed[name] = (kind, detail)
+
+    def bind(self, args):
+        args.targets = {}
+        args.bindings = {}
+        base_nodes = set()
+        for index, (name, (kind, detail)) in enumerate(sorted(self.changed.items())):
+            target, signature = name, detail
+            if kind == "node":
+                base_nodes.add((name.rsplit("@", 1)[0], name.split(":", 1)[1]))
+                target, signature = detail, "node"
+            if target in args.bindings:
+                self.refused.append(f"duplicate target: {target}")
+            replacement = (f"vpp_patch_entry_{index}", signature)
+            args.targets[name] = args.bindings[target] = replacement
+        for name, variant in self.variants:
+            unit = name.rsplit("@", 1)[0]
+            symbol = name.split(":", 1)[1].removesuffix("_" + variant)
+            if (unit, symbol) not in base_nodes:
+                self.refused.append(f"variant without changed default node: {name}")
+        if self.refused:
+            raise ValueError("; ".join(self.refused))
+        if not 1 <= len(args.targets) <= 256:
+            raise ValueError("expected 1 to 256 changed patchable functions or nodes")
+
+
+def inspect_unit(entry, obj, command, workspace):
+    directory, identity, delta = workspace
+    expected = object_inventory(obj, identity)
+    env = dict(os.environ, CCACHE_DISABLE="1")
+    env.pop("VPP_LIVEPATCH_REBUILD", None)
+    for kind in ("original", "corrected"):
+        output = directory / f"{kind}.o"
+        flags = [*command, "-ivfsoverlay", str(directory / kind)]
+        run([*flags, "-o", output], cwd=entry["directory"], env=env)
+        inventory = object_inventory(output, identity)
+        if kind == "original" and inventory != expected:
+            raise ValueError(f"{obj}: target commit does not reproduce original object")
+    variant = next(
+        (
+            item.split("=", 1)[1]
+            for item in flags
+            if item.startswith("-DCLIB_MARCH_VARIANT=")
+        ),
+        "",
+    )
+    delta.compare(expected, inventory, variant)
+    return dict(entry, arguments=[*flags, "-o", str(obj)])
+
+
+def package_version(args, commit, report, directory):
+    paths = changed_sources(commit)
+    roots, digest = snapshot(commit, paths, directory)
+    build = baseline(commit, Path("build-root").resolve())
+    args.build_id = build / "livepatch-build-id"
+    identity = build_id(args.build_id).decode()
+    args.id = f"fix-{commit[:12]}-{identity}-{digest[:12]}"
+    args.output = args.destination / (args.id + ".patch")
+    report.update(build_id=identity, build=str(build), id=args.id, source_digest=digest)
+    source = overlays(build, roots, directory)
+    delta = Delta()
+    report.update(vars(delta))
+    workspace = directory, identity, delta
+    commands = [
+        inspect_unit(entry, obj, command, workspace)
+        for entry, obj, command in changed_units(build, source, paths)
+    ]
+    delta.bind(args)
+    args.compile_commands = directory / "commands.json"
+    args.compile_commands.write_text(json.dumps(commands))
+    args.include = [source]
+    build_patch(args)
+    report["package"] = str(args.output)
+    print(f"{args.output} (build {identity})")
+
+
+def version(args):
+    commit = target_commit(args.commit)
+    key = os.getenv("LIVEPATCH_SIGNING_KEY")
+    if not key or not Path(key).is_file():
+        raise ValueError("set LIVEPATCH_SIGNING_KEY to the Ed25519 private key path")
+    args.key = Path(key).resolve()
+    args.destination = Path(
+        os.getenv("LIVEPATCH_OUTPUT_DIR", "build-root/build-livepatch")
+    ).resolve()
+    args.destination.mkdir(parents=True, exist_ok=True)
+    path = args.destination / f"{commit}.json"
+    if path.resolve() == args.key:
+        raise ValueError("report would overwrite signing key")
+    report = {"target": commit}
+    try:
+        with tempfile.TemporaryDirectory(dir=args.destination) as directory:
+            package_version(args, commit, report, Path(directory))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        report["error"] = str(error)
+        raise
+    finally:
+        with tempfile.TemporaryDirectory(dir=args.destination) as directory:
+            temporary = Path(directory) / "report"
+            temporary.write_text(json.dumps(report, indent=2) + "\n")
+            temporary.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True)
+    release = commands.add_parser(
+        "version", help="build the current changes for a target commit"
+    )
+    release.add_argument("commit")
+    release.set_defaults(action=version, source=None, images=[], cc="clang-19")
+    inspect = commands.add_parser("inventory", help="list targets as JSON lines")
+    inspect.add_argument("images", nargs="+", type=Path)
+    inspect.add_argument("--inline", help="only callers that inlined this function")
+    inspect.set_defaults(action=inventory)
+    build = argparse.ArgumentParser(add_help=False)
+    build.add_argument(
+        "--build-id", required=True, type=Path, help="livepatch-build-id"
+    )
+    build.add_argument(
+        "--key", required=True, type=Path, help="Ed25519 PEM private key"
+    )
+    build.add_argument(
+        "--output", required=True, type=Path, help="signed patch package"
+    )
+    build.add_argument("-I", "--include", action="append", default=[], type=Path)
+    build.add_argument("--cc", default="clang-19")
+    build.set_defaults(action=build_patch)
+    manual = commands.add_parser(
+        "build", parents=[build], help="compile and sign a C patch"
+    )
+    manual.add_argument("--source", required=True, type=Path, help="patch C source")
+    rebuild = commands.add_parser(
+        "rebuild",
+        parents=[build],
+        help="recompile inline callers from the corrected tree",
+    )
+    rebuild.add_argument(
+        "images", nargs="+", type=Path, help="original instrumented images"
+    )
+    rebuild.add_argument(
+        "--inline", required=True, help="name of the corrected inline function"
+    )
+    rebuild.add_argument("--id", required=True, help="patch identifier")
+    rebuild.add_argument(
+        "--compile-commands", required=True, type=Path, help="compile_commands.json"
+    )
+    rebuild.set_defaults(source=None)
+    args = parser.parse_args()
+    try:
+        args.action(args)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

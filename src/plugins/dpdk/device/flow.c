@@ -715,6 +715,30 @@ done:
   return rv;
 }
 
+/* Keep the software indices and marks stable across a port reconfiguration. */
+clib_error_t *
+dpdk_rebuild_flows (dpdk_device_t *xd, int restore)
+{
+  dpdk_flow_entry_t *entry;
+  pool_foreach (entry, xd->flow_entries)
+    {
+      if (restore)
+	{
+	  if (dpdk_flow_add (xd, vnet_get_flow (entry->flow_index), entry))
+	    return clib_error_return (0, "port %u failed to restore flow %u", xd->port_id,
+				      entry->flow_index);
+	  continue;
+	}
+      if (!entry->handle)
+	continue;
+      if (rte_flow_destroy (xd->port_id, entry->handle, &xd->last_flow_error))
+	return clib_error_return (0, "port %u failed to remove flow %u", xd->port_id,
+				  entry->flow_index);
+      entry->handle = 0;
+    }
+  return 0;
+}
+
 int
 dpdk_flow_ops_fn (vnet_main_t *vnm, vnet_flow_dev_op_t op, u32 dev_instance, u32 flow_index)
 {
@@ -725,6 +749,9 @@ dpdk_flow_ops_fn (vnet_main_t *vnm, vnet_flow_dev_op_t op, u32 dev_instance, u32
   dpdk_flow_entry_t *fe;
   dpdk_flow_lookup_entry_t *fle = 0;
   int rv;
+
+  if (dpdk_recovery_busy (xd))
+    return VNET_FLOW_ERROR_INTERNAL;
 
   /* recycle old flow lookup entries only after the main loop counter
      increases - i.e. previously DMA'ed packets were handled */

@@ -8,6 +8,7 @@
 
 #include <vlib/vlib.h>
 #include <vlib/unix/unix.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/ethernet/ethernet.h>
 
 #include <netmap/net_netmap.h>
@@ -91,6 +92,12 @@ VNET_DEVICE_CLASS_TX_FN (netmap_device_class) (vlib_main_t * vm,
   vnet_interface_output_runtime_t *rd = (void *) node->runtime_data;
   netmap_if_t *nif = pool_elt_at_index (nm->interfaces, rd->dev_instance);
   int cur_ring;
+
+  if (PREDICT_FALSE (vnet_hw_if_is_recovering (nif->hw_if_index)))
+    {
+      vlib_buffer_free (vm, buffers, frame->n_vectors);
+      return frame->n_vectors;
+    }
 
   clib_spinlock_lock_if_init (&nif->lockp);
 
@@ -215,8 +222,23 @@ netmap_subif_add_del_function (vnet_main_t * vnm,
   return 0;
 }
 
+static clib_error_t *
+netmap_recover (const vnet_recovery_target_t *target)
+{
+  netmap_if_t *nif = pool_elt_at_index (netmap_main.interfaces, target->dev_instance);
+  if (ioctl (nif->fd, NIOCTXSYNC, NULL) < 0 || ioctl (nif->fd, NIOCRXSYNC, NULL) < 0)
+    return clib_error_return_unix (0, "synchronize netmap port %u", target->sw_if_index);
+  return 0;
+}
+
+static const vnet_recovery_ops_t netmap_recovery = {
+  .name = "netmap",
+  .reset = netmap_recover,
+};
+
 /* *INDENT-OFF* */
 VNET_DEVICE_CLASS (netmap_device_class) = {
+  .recovery = &netmap_recovery,
   .name = "netmap",
   .format_device_name = format_netmap_device_name,
   .format_device = format_netmap_device,

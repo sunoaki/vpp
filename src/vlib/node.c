@@ -6,6 +6,7 @@
 /* node.c: VLIB processing nodes */
 
 #include <vlib/vlib.h>
+#include <vlib/livepatch/runtime.h>
 #include <vlib/threads.h>
 
 /* Query node given name. */
@@ -928,6 +929,10 @@ vlib_node_set_march_variant (vlib_main_t *vm, u32 node_index,
   vlib_node_fn_variant_t *v;
   vlib_node_t *n = vlib_get_node (vm, node_index);
 
+#if VPP_ENABLE_LIVEPATCH
+  if (vlib_patch_owns_node (node_index))
+    return -1;
+#endif
   if (n->node_fn_registrations == 0)
     return -1;
 

@@ -11,6 +11,7 @@
 #include <vlib/init.h>
 #include <vlib/unix/unix.h>
 #include <vnet/ethernet/ethernet.h>
+#include <vnet/interface/recovery.h>
 #include <vnet/fib/fib_entry.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/dpo/interface_tx_dpo.h>
@@ -614,6 +615,7 @@ pppoe_session_detach (pppoe_main_t *pem, pppoe_session_t *t)
 
   /* the clears can grow the interface pools, so the interface is read again */
   si = vnet_get_sw_interface (vnm, t->sw_if_index);
+  vnet_recovery_forget (t->sw_if_index);
   si->flags |= VNET_SW_INTERFACE_FLAG_HIDDEN;
   vnet_sw_interface_set_flags (vnm, t->sw_if_index, 0 /* down */);
 

@@ -237,6 +237,7 @@ class TestVxlanGpe(BridgeDomain, VppTestCase):
             vni=self.single_tunnel_vni,
         )
         r.add_vpp_config()
+        r.recover_driver()
         self.vapi.sw_interface_set_l2_bridge(
             rx_sw_if_index=r.sw_if_index, bd_id=self.single_tunnel_bd
         )

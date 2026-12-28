@@ -54,7 +54,7 @@ tap_pre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 
   pool_foreach (tif, tm->interfaces)
     {
-      if (tif->packet_coalesce)
+      if ((tif->packet_coalesce) && !vnet_hw_if_is_recovering (tif->hw_if_index))
 	{
 	  tap_txq_t *txq_vring;
 	  vec_foreach (txq_vring, tif->tx_queues)

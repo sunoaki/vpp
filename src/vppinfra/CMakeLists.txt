@@ -263,6 +263,11 @@ elseif("${CMAKE_SYSTEM_NAME}" STREQUAL "FreeBSD")
    )
 endif()
 
+if(VPP_ENABLE_LIVEPATCH)
+  list(APPEND VPPINFRA_SRCS livepatch.c)
+  list(APPEND VPPINFRA_HEADERS livepatch.h)
+endif()
+
 add_vpp_library(vppinfra
   SOURCES ${VPPINFRA_SRCS}
   LINK_LIBRARIES m ${VPPINFRA_LIBS}

@@ -53,6 +53,7 @@ install(
 set(VPP_API_FILES
   api/vpe_types.api
   api/vpe.api
+  api/livepatch.api
 )
 
 vpp_add_api_files(vpp core vpp ${VPP_API_FILES})
@@ -73,6 +74,7 @@ set(VPP_SOURCES
   app/vpe_cli.c
   app/version.c
   api/api.c
+  api/livepatch.c
   api/json_format.c
   api/types.c
 )

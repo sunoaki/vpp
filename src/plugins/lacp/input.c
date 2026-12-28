@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <vnet/bonding/node.h>
 #include <lacp/node.h>
+#include <lacp/recovery.h>
 #include <vlib/stats/stats.h>
 
 static int
@@ -134,7 +135,7 @@ lacp_input (vlib_main_t * vm, vlib_buffer_t * b0, u32 bi0)
 
   mif =
     bond_get_member_by_sw_if_index (vnet_buffer (b0)->sw_if_index[VLIB_RX]);
-  if ((mif == 0) || (mif->mode != BOND_MODE_LACP))
+  if ((mif == 0) || (mif->mode != BOND_MODE_LACP) || lacp_member_isolated (mif))
     {
       return LACP_ERROR_DISABLED;
     }
@@ -209,9 +210,10 @@ lacp_input (vlib_main_t * vm, vlib_buffer_t * b0, u32 bi0)
       vlib_stats_set_gauge (
 	bm->stats[bif->sw_if_index][mif->sw_if_index].partner_state,
 	mif->partner.state);
-      mif->last_packet_signature_valid = 1;
+      mif->last_packet_signature_valid = e == LACP_ERROR_NONE;
       mif->last_packet_signature = last_packet_signature;
     }
+  lacp_record_progress (vm, mif, e);
   mif->pdu_received++;
 
   if (mif->last_rx_pkt)

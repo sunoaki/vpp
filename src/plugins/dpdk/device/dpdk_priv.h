@@ -38,6 +38,11 @@ dpdk_device_flag_set (dpdk_device_t *xd, __typeof__ (xd->flags) flag, int val)
 }
 
 void dpdk_counters_xstats_init (dpdk_device_t *xd);
+extern const struct vnet_recovery_ops dpdk_recovery;
+void dpdk_watch_recovery (dpdk_device_t *xd);
+int dpdk_recovery_busy (dpdk_device_t *xd);
+clib_error_t *dpdk_rebuild_flows (dpdk_device_t *xd, int restore);
+clib_error_t *dpdk_recover_rss (dpdk_device_t *xd, struct rte_eth_dev_info *info);
 
 static inline void
 dpdk_get_xstats (dpdk_device_t *xd, clib_thread_index_t thread_index)

@@ -37,6 +37,9 @@ macro(add_vpp_driver name)
   endif()
 
   add_library(${driver_name} SHARED ${DRIVER_SOURCES})
+  if(COMMAND vpp_patch_instrument)
+    vpp_patch_instrument(${driver_name})
+  endif()
   target_include_directories(${driver_name} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}

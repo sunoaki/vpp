@@ -581,6 +581,7 @@ class TestVxlanL2Mode(VppTestCase):
 
         # Resolve ARP
         VppNeighbor(self, t.sw_if_index, self.pg1.remote_mac, dstIP).add_vpp_config()
+        t.recover_driver()
 
         # Send packets
         NUM_PKTS = 128

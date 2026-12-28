@@ -20,6 +20,7 @@
 #include <vlib/pci/pci.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/interface/rx_queue_funcs.h>
+#include <vnet/interface/recovery.h>
 
 #include <rdma/rdma.h>
 
@@ -1415,9 +1416,67 @@ static char *rdma_tx_func_error_strings[] = {
 #undef _
 };
 
-VNET_DEVICE_CLASS (rdma_device_class) =
+static int
+rdma_filters_missing (const vnet_recovery_target_t *target)
 {
+  rdma_device_t *rd = pool_elt_at_index (rdma_main.devices, target->dev_instance);
+  u32 flags = clib_atomic_load_relax_n (&rd->flags);
+  if (flags & RDMA_DEVICE_F_ERROR)
+    return 0;
+  return !rd->flow_ucast4 || !rd->flow_ucast6 ||
+	 (!(flags & RDMA_DEVICE_F_PROMISC) && (!rd->flow_mcast4 || !rd->flow_mcast6));
+}
+
+static clib_error_t *
+rdma_check_port (const vnet_recovery_target_t *target)
+{
+  rdma_device_t *rd = pool_elt_at_index (rdma_main.devices, target->dev_instance);
+  u32 flags = clib_atomic_load_relax_n (&rd->flags);
+  if (!(flags & RDMA_DEVICE_F_ADMIN_UP) || (flags & RDMA_DEVICE_F_ERROR) || !rd->rx_qp4 ||
+      !rd->rx_qp6)
+    return clib_error_return (0, "RDMA receive queues unavailable");
+
+  struct ibv_port_attr attr;
+  if (ibv_query_port (rd->ctx, rd->port_num, &attr))
+    return clib_error_return (0, "RDMA port %u query failed", rd->port_num);
+  if (attr.state != IBV_PORT_ACTIVE && attr.state != IBV_PORT_ACTIVE_DEFER)
+    return clib_error_return (0, "RDMA port %u inactive", rd->port_num);
+  return 0;
+}
+
+static clib_error_t *
+rdma_recover_filters (const vnet_recovery_target_t *target)
+{
+  rdma_device_t *rd = pool_elt_at_index (rdma_main.devices, target->dev_instance);
+  for (u32 qid = 0; qid < vec_len (rd->txqs); qid++)
+    if (rd->txqs[qid].error)
+      return clib_error_return (0, "RDMA TX queue %u requires reinitialization", qid);
+
+  int promisc = clib_atomic_load_relax_n (&rd->flags) & RDMA_DEVICE_F_PROMISC;
+  if (promisc ? rdma_dev_set_promisc (rd) : rdma_dev_set_ucast (rd))
+    return clib_error_return (0, "RDMA receive filter installation failed");
+  return 0;
+}
+
+static clib_error_t *
+rdma_verify_filters (const vnet_recovery_target_t *target)
+{
+  if (rdma_filters_missing (target))
+    return clib_error_return (0, "RDMA receive filters incomplete");
+  return rdma_check_port (target);
+}
+
+static const vnet_recovery_ops_t rdma_recovery = {
+  .name = "rdma-rx-filters",
+  .fault = rdma_filters_missing,
+  .check = rdma_check_port,
+  .reset = rdma_recover_filters,
+  .verify = rdma_verify_filters,
+};
+
+VNET_DEVICE_CLASS (rdma_device_class) = {
   .name = "RDMA interface",
+  .recovery = &rdma_recovery,
   .format_device = format_rdma_device,
   .format_device_name = format_rdma_device_name,
   .admin_up_down_function = rdma_interface_admin_up_down,

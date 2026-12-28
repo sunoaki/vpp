@@ -15,6 +15,7 @@ VLIB_REGISTER_LOG_CLASS (dev_log, static) = {
 };
 
 static vnet_dev_rt_op_t *rt_ops;
+static u32 rt_readers;
 
 static void
 _vnet_dev_rt_exec_op (vlib_main_t *vm, vnet_dev_rt_op_t *op)
@@ -60,27 +61,32 @@ vnet_dev_rt_mgmt_node_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  vlib_frame_t *frame)
 {
   clib_thread_index_t thread_index = vm->thread_index;
-  vnet_dev_rt_op_t *op, *ops = __atomic_load_n (&rt_ops, __ATOMIC_ACQUIRE);
+  /* Completion of the last operation can precede the end of another
+     worker's scan. Pin the vector before loading its published address. */
+  __atomic_fetch_add (&rt_readers, 1, __ATOMIC_SEQ_CST);
+  vnet_dev_rt_op_t *op, *ops = __atomic_load_n (&rt_ops, __ATOMIC_SEQ_CST);
   u32 n_pending = 0;
   uword rv = 0;
 
   vec_foreach (op, ops)
     {
-      if (!op->completed && op->thread_index == thread_index)
+      if (clib_atomic_load_acq_n (&op->completed))
+	continue;
+      if (op->thread_index != thread_index)
 	{
-	  if (op->in_order == 1 && n_pending)
-	    {
-	      vlib_node_set_interrupt_pending (vm, node->node_index);
-	      return rv;
-	    }
-	  _vnet_dev_rt_exec_op (vm, op);
-	  rv++;
+	  n_pending++;
+	  continue;
 	}
-
-      if (op->completed == 0)
-	n_pending++;
+      if (op->in_order && n_pending)
+	{
+	  vlib_node_set_interrupt_pending (vm, node->node_index);
+	  break;
+	}
+      _vnet_dev_rt_exec_op (vm, op);
+      rv++;
     }
 
+  __atomic_fetch_sub (&rt_readers, 1, __ATOMIC_SEQ_CST);
   return rv;
 }
 
@@ -100,8 +106,6 @@ vnet_dev_rt_exec_ops (vlib_main_t *vm, vnet_dev_t *dev, vnet_dev_rt_op_t *ops,
   clib_bitmap_t *remote_bmp = 0;
   u32 i;
 
-  ASSERT (rt_ops == 0);
-
   if (vlib_worker_thread_barrier_held ())
     {
       for (op = ops; op < (ops + n_ops); op++)
@@ -116,21 +120,9 @@ vnet_dev_rt_exec_ops (vlib_main_t *vm, vnet_dev_t *dev, vnet_dev_rt_op_t *ops,
       return VNET_DEV_OK;
     }
 
-  while (n_ops)
-    {
-      if (op->thread_index != vm->thread_index)
-	break;
-
-      _vnet_dev_rt_exec_op (vm, op);
-      log_debug (
-	dev, "port %u rx node runtime update on thread %u executed locally",
-	op->port->port_id, op->thread_index);
-      op++;
-      n_ops--;
-    }
-
-  if (n_ops == 0)
-    return VNET_DEV_OK;
+  /* Other device processes can run while the publisher is suspended. */
+  while (clib_atomic_load_acq_n (&rt_ops))
+    vlib_process_suspend (vm, 5e-5);
 
   for (op = ops; op < (ops + n_ops); op++)
     {
@@ -169,7 +161,7 @@ vnet_dev_rt_exec_ops (vlib_main_t *vm, vnet_dev_t *dev, vnet_dev_rt_op_t *ops,
 
   vec_foreach (op, remote_ops)
     {
-      while (op->completed == 0)
+      while (!clib_atomic_load_acq_n (&op->completed))
 	vlib_process_suspend (vm, 5e-5);
 
       log_debug (
@@ -177,7 +169,9 @@ vnet_dev_rt_exec_ops (vlib_main_t *vm, vnet_dev_t *dev, vnet_dev_rt_op_t *ops,
 	op->port->port_id, op->thread_index);
     }
 
-  __atomic_store_n (&rt_ops, 0, __ATOMIC_RELAXED);
+  __atomic_store_n (&rt_ops, 0, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n (&rt_readers, __ATOMIC_SEQ_CST))
+    vlib_process_suspend (vm, 5e-5);
   vec_free (remote_ops);
   clib_bitmap_free (remote_bmp);
   return VNET_DEV_OK;

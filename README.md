@@ -75,6 +75,14 @@ interest. To see the available targets run:
 
     make
 
+Native Linux builds enable live patching by default and require Clang 19
+and the LLVM 19.1 development package. To build without instrumentation,
+pass `VPP_EXTRA_CMAKE_ARGS=-DVPP_ENABLE_LIVEPATCH=OFF`. To sign the current
+source changes for an instrumented commit, retain the target build and run
+`LIVEPATCH_SIGNING_KEY=/path/to/key.pem make livepatch <commit>`.
+See [Live patching and interface recovery](docs/developer/corearchitecture/livepatch.rst)
+for target selection, deployment and recovery commands.
+
 
 ### Quick-start: Vagrant
 
